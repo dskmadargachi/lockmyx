@@ -263,6 +263,28 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
     var logOpen by remember { mutableStateOf(false) }
     var fakeMenu by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
+    var folderBusy by remember { mutableStateOf<String?>(null) }
+    val changeFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()) { uri ->
+        PickerGuard.end()
+        if (uri != null) {
+            folderBusy = "Copying vault to new folder and verifying…"
+            scope.launch {
+                val r = withContext(Dispatchers.IO) {
+                    try { VaultFolder.takePermission(ctx, uri) } catch (_: Throwable) { }
+                    VaultFolder.copyFolderTo(ctx, uri) { done, total ->
+                        scope.launch(Dispatchers.Main) {
+                            folderBusy = "Copying and verifying… $done/$total files"
+                        }
+                    }
+                }
+                folderBusy = null; tick++
+                toast(ctx, if (r.ok)
+                    "Vault folder changed. Old folder kept as backup."
+                    else r.message)
+            }
+        }
+    }
 
     val backupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")) { uri ->
@@ -303,6 +325,11 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
                 if (fake.isSetup) fakeMenu = true else onFakeSetup()
             } }
         }
+        item { SettingsRow(Icons.Filled.Folder, "Vault folder · ফোল্ডার",
+            (VaultFolder.folderName(ctx) ?: "Not chosen") +
+            " — data stays here even if app is deleted. Tap to change folder.") {
+            PickerGuard.begin(); changeFolderLauncher.launch(null)
+        } }
         item { SettingsRow(Icons.Filled.PhotoCamera, "Intruder selfie",
             if (prefs.intruderOn) "On — photo after 3 wrong PINs" else "Off") {
             intruderList = true
@@ -342,12 +369,19 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
             onLockNow()
         } }
         item {
-            Text("LockMyX v1.2 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player",
+            Text("LockMyX v1.3 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player\nVault folder survives uninstall",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                 modifier = Modifier.padding(20.dp))
         }
     }
 
+    if (folderBusy != null) AlertDialog(onDismissRequest = { },
+        title = { Text("Vault folder") },
+        text = { Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(color = Brand.Orange, modifier = Modifier.size(24.dp))
+            Spacer(Modifier.width(14.dp)); Text(folderBusy!!)
+        } },
+        confirmButton = {})
     if (autoLockDialog) AlertDialog(onDismissRequest = { autoLockDialog = false },
         title = { Text("Auto-lock") },
         text = { Column {
@@ -412,15 +446,19 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
     BackHandler(enabled = intruderList || logOpen) {
         intruderList = false; logOpen = false; tick++; Unit
     }
-    if (intruderList) IntruderScreen(prefs,
+    if (intruderList) IntruderScreen(store, prefs,
         onClose = { intruderList = false; tick++; Unit })
     if (logOpen) LogScreen { logOpen = false }
 }
 
 @Composable
-fun IntruderScreen(prefs: Prefs, onClose: () -> Unit) {
+fun IntruderScreen(store: VaultStore, prefs: Prefs, onClose: () -> Unit) {
     val ctx = LocalContext.current
-    var files by remember { mutableStateOf(Intruders.list(ctx)) }
+    val scope = rememberCoroutineScope()
+    var files by remember { mutableStateOf<List<Intruders.Entry>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        files = withContext(Dispatchers.IO) { Intruders.list(ctx) }
+    }
     var tick by remember { mutableStateOf(0) }
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()) { }
@@ -456,10 +494,10 @@ fun IntruderScreen(prefs: Prefs, onClose: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.weight(1f)) {
-                    items(files, key = { it.name }) { f ->
-                        val bmp by produceState<android.graphics.Bitmap?>(null, f.name) {
+                    items(files, key = { it.name + it.inFolder }) { f ->
+                        val bmp by produceState<android.graphics.Bitmap?>(null, f.name, f.inFolder) {
                             value = withContext(Dispatchers.IO) {
-                                Intruders.read(ctx, f)?.let {
+                                Intruders.read(ctx, f, store.masterKey)?.let {
                                     BitmapFactory.decodeByteArray(it, 0, it.size)
                                 }
                             }
@@ -471,13 +509,14 @@ fun IntruderScreen(prefs: Prefs, onClose: () -> Unit) {
                                     Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
                             }
                             Text(SimpleDateFormat("dd MMM, hh:mm a", Locale.US)
-                                .format(Date(f.name.removeSuffix(".enc").toLongOrNull() ?: 0)),
+                                .format(Date(f.ts)),
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
-                Button(onClick = { Intruders.clear(ctx); files = emptyList() },
+                Button(onClick = { scope.launch(Dispatchers.IO) { Intruders.clear(ctx) }
+                    files = emptyList() },
                     colors = ButtonDefaults.buttonColors(containerColor = Brand.Orange),
                     modifier = Modifier.align(Alignment.CenterHorizontally)
                         .padding(bottom = 20.dp)) { Text("Delete all intruder photos") }

@@ -29,46 +29,63 @@ data class Album(val id: String, var name: String, var parentId: String?)
 
 /** App-wide settings (non-secret). Secrets never live here — only wrapped keys. */
 class Prefs(ctx: Context) {
+    private val appCtx = ctx.applicationContext
     val sp: SharedPreferences = ctx.getSharedPreferences("lockmyx", Context.MODE_PRIVATE)
-    var darkMode: Boolean get() = sp.getBoolean("dark", false); set(v) = sp.edit().putBoolean("dark", v).apply()
-    var followSystemTheme: Boolean get() = sp.getBoolean("sysTheme", true); set(v) = sp.edit().putBoolean("sysTheme", v).apply()
-    var autoLockSec: Int get() = sp.getInt("autoLock", 0); set(v) = sp.edit().putInt("autoLock", v).apply()
-    var intruderOn: Boolean get() = sp.getBoolean("intruder", true); set(v) = sp.edit().putBoolean("intruder", v).apply()
-    var shredOriginals: Boolean get() = sp.getBoolean("shred", false); set(v) = sp.edit().putBoolean("shred", v).apply()
-    var flipShakeLock: Boolean get() = sp.getBoolean("flipShake", false); set(v) = sp.edit().putBoolean("flipShake", v).apply()
-    var sortMode: Int get() = sp.getInt("sort", 0); set(v) = sp.edit().putInt("sort", v).apply()
+    // Settings also mirror into the vault-folder manifest (survives reinstall).
+    private fun sync() = VaultFolder.onSettingChanged(appCtx)
+    var darkMode: Boolean get() = sp.getBoolean("dark", false)
+        set(v) { sp.edit().putBoolean("dark", v).apply(); sync() }
+    var followSystemTheme: Boolean get() = sp.getBoolean("sysTheme", true)
+        set(v) { sp.edit().putBoolean("sysTheme", v).apply(); sync() }
+    var autoLockSec: Int get() = sp.getInt("autoLock", 0)
+        set(v) { sp.edit().putInt("autoLock", v).apply(); sync() }
+    var intruderOn: Boolean get() = sp.getBoolean("intruder", true)
+        set(v) { sp.edit().putBoolean("intruder", v).apply(); sync() }
+    var shredOriginals: Boolean get() = sp.getBoolean("shred", false)
+        set(v) { sp.edit().putBoolean("shred", v).apply(); sync() }
+    var flipShakeLock: Boolean get() = sp.getBoolean("flipShake", false)
+        set(v) { sp.edit().putBoolean("flipShake", v).apply(); sync() }
+    var sortMode: Int get() = sp.getInt("sort", 0)
+        set(v) { sp.edit().putInt("sort", v).apply(); sync() }
     var failCount: Int get() = sp.getInt("fails", 0); set(v) = sp.edit().putInt("fails", v).apply()
     var lockoutUntil: Long get() = sp.getLong("lockoutUntil", 0); set(v) = sp.edit().putLong("lockoutUntil", v).apply()
 }
 
 /**
- * One vault (real or fake/decoy). Layout under filesDir/<name>/:
- *   meta.enc      encrypted JSON metadata (items, albums, wrapped per-file keys)
- *   blobs/<id>    AES-256-GCM encrypted file, unique key + nonce
- *   thumbs/<id>   encrypted JPEG thumbnail
- * The wrapped master key + salt live in SharedPreferences (useless without the PIN).
+ * One vault (real or fake/decoy). Since v1.3 ALL data lives in the ONE
+ * user-chosen external folder (see VaultFolder): wrapped master-key record
+ * in lockmyx.json, encrypted meta, flat b_/t_ (fake: fb_/ft_) blobs/thumbs
+ * via SAF streams — uninstall/reinstall keeps the vault, choose the same
+ * folder and unlock with the PIN. Internal filesDir/SharedPreferences are
+ * only a kept backup of the pre-v1.3 vault (and a fallback before a folder
+ * is chosen); they are never the live copy once a folder is adopted.
  */
 class VaultStore(val ctx: Context, val name: String) {
     val prefs = Prefs(ctx)
     private val sp get() = prefs.sp
-    val dir = File(ctx.filesDir, name)
-    private val blobDir = File(dir, "blobs")
-    private val thumbDir = File(dir, "thumbs")
-    private val metaFile = File(dir, "meta.enc")
+    private val dir = File(ctx.filesDir, name) // legacy internal backup only
+    private val metaName = if (name == "fake") "fake-meta.enc" else "vault-meta.enc"
+    private val blobPrefix = if (name == "fake") "fb_" else "b_"
+    private val thumbPrefix = if (name == "fake") "ft_" else "t_"
+    fun blobName(id: String) = "$blobPrefix$id.enc"
+    fun thumbName(id: String) = "$thumbPrefix$id.enc"
+    private val useFolder get() = VaultFolder.treeUri(ctx) != null &&
+        VaultFolder.manifest(ctx) != null
 
     var masterKey: ByteArray? = null; private set
     val items = mutableListOf<VaultItem>()
     val albums = mutableListOf<Album>()
     val isFake get() = name == "fake"
-    val isSetup get() = sp.contains("${name}_wrapped")
+    val isSetup get() = VaultFolder.record(ctx, name) != null ||
+        (VaultFolder.treeUri(ctx) == null && sp.contains("${name}_wrapped"))
     val isUnlocked get() = masterKey != null
 
-    /** Create a brand-new vault protected by [pin]. */
+    /** Create a brand-new vault protected by [pin] (folder already chosen). */
     fun setup(pin: String) {
-        dir.mkdirs(); blobDir.mkdirs(); thumbDir.mkdirs()
         masterKey = Crypto.randomBytes(32)
         wrapMaster(pin)
         items.clear(); albums.clear(); saveMeta()
+        if (!isFake) IntruderKeys.ensure(ctx, masterKey!!)
     }
 
     private fun wrapMaster(pin: String) {
@@ -76,6 +93,10 @@ class VaultStore(val ctx: Context, val name: String) {
         val kek = Crypto.deriveKek(pin, salt)
         val wrapped = Crypto.encryptBytes(kek, masterKey!!)
         Crypto.wipe(kek)
+        // Live copy: folder manifest. Mirror: internal prefs (kept backup).
+        if (VaultFolder.treeUri(ctx) != null)
+            VaultFolder.saveRecord(ctx, name, Crypto.b64(salt), Crypto.b64(wrapped),
+                Crypto.PBKDF2_ITERATIONS, pin.length)
         sp.edit()
             .putString("${name}_salt", Crypto.b64(salt))
             .putString("${name}_wrapped", Crypto.b64(wrapped))
@@ -84,17 +105,27 @@ class VaultStore(val ctx: Context, val name: String) {
             .apply()
     }
 
-    fun pinLength(): Int = sp.getInt("${name}_pinlen", 6)
+    fun pinLength(): Int = VaultFolder.record(ctx, name)?.optInt("pinlen", 6)
+        ?: sp.getInt("${name}_pinlen", 6)
 
     /** Try to unlock with [pin]. Returns true on success. Key is erased on [lock]. */
     fun unlock(pin: String): Boolean {
-        val salt = Crypto.unb64(sp.getString("${name}_salt", null) ?: return false)
-        val wrapped = Crypto.unb64(sp.getString("${name}_wrapped", null) ?: return false)
-        val iter = sp.getInt("${name}_iter", Crypto.PBKDF2_ITERATIONS)
-        val kek = Crypto.deriveKek(pin, salt, iter)
+        val rec = VaultFolder.record(ctx, name)
+        val saltB64 = rec?.optString("salt")?.takeIf { it.isNotEmpty() }
+            ?: sp.getString("${name}_salt", null) ?: return false
+        val wrappedB64 = rec?.optString("wrapped")?.takeIf { it.isNotEmpty() }
+            ?: sp.getString("${name}_wrapped", null) ?: return false
+        val iter = rec?.optInt("iter", Crypto.PBKDF2_ITERATIONS)
+            ?: sp.getInt("${name}_iter", Crypto.PBKDF2_ITERATIONS)
+        val kek = Crypto.deriveKek(pin, Crypto.unb64(saltB64), iter)
         return try {
-            masterKey = Crypto.decryptBytes(kek, wrapped)
-            loadMeta(); true
+            masterKey = Crypto.decryptBytes(kek, Crypto.unb64(wrappedB64))
+            loadMeta()
+            if (!isFake) {
+                val mk = masterKey!!.copyOf()
+                Thread { IntruderKeys.ensure(ctx, mk); Crypto.wipe(mk) }.start()
+            }
+            true
         } catch (_: Exception) {
             masterKey = null; false
         } finally { Crypto.wipe(kek) }
@@ -109,6 +140,13 @@ class VaultStore(val ctx: Context, val name: String) {
 
     fun destroy() {
         lock()
+        // folder copy (live) + internal backup copy both go
+        try {
+            VaultFolder.listNames(ctx, blobPrefix).forEach { VaultFolder.shred(ctx, it) }
+            VaultFolder.listNames(ctx, thumbPrefix).forEach { VaultFolder.shred(ctx, it) }
+            VaultFolder.shred(ctx, metaName); VaultFolder.shred(ctx, "$metaName.bak")
+            if (VaultFolder.manifest(ctx) != null) VaultFolder.removeRecord(ctx, name)
+        } catch (t: Throwable) { AppLog.error("vault", "destroy folder part failed", t) }
         dir.deleteRecursively()
         sp.edit().remove("${name}_salt").remove("${name}_wrapped")
             .remove("${name}_iter").remove("${name}_pinlen").apply()
@@ -131,16 +169,22 @@ class VaultStore(val ctx: Context, val name: String) {
                 put("id", a.id); put("name", a.name); put("parent", a.parentId ?: JSONObject.NULL)
             }) }
         })
-        dir.mkdirs()
-        val tmp = File(dir, "meta.tmp")
-        tmp.writeBytes(Crypto.encryptBytes(mk, root.toString().toByteArray(Charsets.UTF_8)))
-        if (!tmp.renameTo(metaFile)) { tmp.copyTo(metaFile, overwrite = true); tmp.delete() }
+        val bytes = Crypto.encryptBytes(mk, root.toString().toByteArray(Charsets.UTF_8))
+        if (useFolder) VaultFolder.writeBytesAtomic(ctx, metaName, bytes)
+        else {
+            dir.mkdirs()
+            val tmp = File(dir, "meta.tmp"); val metaFile = File(dir, "meta.enc")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(metaFile)) { tmp.copyTo(metaFile, overwrite = true); tmp.delete() }
+        }
     }
 
     private fun loadMeta() {
         items.clear(); albums.clear()
-        if (!metaFile.exists()) return
-        val json = String(Crypto.decryptBytes(masterKey!!, metaFile.readBytes()), Charsets.UTF_8)
+        val enc = if (useFolder) VaultFolder.readBytesWithBak(ctx, metaName)
+                  else File(dir, "meta.enc").takeIf { it.exists() }?.readBytes()
+        if (enc == null || enc.isEmpty()) return
+        val json = String(Crypto.decryptBytes(masterKey!!, enc), Charsets.UTF_8)
         val root = JSONObject(json)
         root.optJSONArray("items")?.let { arr ->
             for (n in 0 until arr.length()) { val o = arr.getJSONObject(n)
@@ -163,8 +207,6 @@ class VaultStore(val ctx: Context, val name: String) {
     private fun fileKey(item: VaultItem): ByteArray =
         Crypto.decryptBytes(masterKey!!, Crypto.unb64(item.wrappedKey))
 
-    fun blobFile(item: VaultItem) = File(blobDir, item.id)
-    fun thumbFile(item: VaultItem) = File(thumbDir, item.id)
 
     fun kindOf(mime: String, fileName: String): Kind = when {
         mime.startsWith("image/") -> Kind.PHOTO
@@ -217,37 +259,37 @@ class VaultStore(val ctx: Context, val name: String) {
                      durationMs: Long = 0): VaultItem {
         val mk = masterKey ?: throw IllegalStateException("Vault is locked")
         val id = UUID.randomUUID().toString()
-        blobDir.mkdirs(); thumbDir.mkdirs()
-        val blob = File(blobDir, id)
-        val thumbFile = File(thumbDir, id)
         var fileKey: ByteArray? = null
         try {
-            // compress documents only — media is already compressed
-            fileKey = Crypto.encryptStream(input, blob,
-                compress = kind == Kind.DOC || kind == Kind.NOTE)
+            // Stream-encrypt straight into the vault folder (SAF stream,
+            // bounded memory — a large video never loads whole into RAM).
+            // Compress documents only; media is already compressed.
+            val counting = CountingOutputStream(VaultFolder.openOutput(ctx, blobName(id)))
+            fileKey = counting.use { out ->
+                Crypto.encryptStream(input, out,
+                    compress = kind == Kind.DOC || kind == Kind.NOTE)
+            }
             var hasThumb = false
             if (thumbJpeg != null) {
                 // thumbnail uses the same per-file key so one wrapped key covers both
-                encryptThumbWithKey(thumbJpeg, thumbFile, fileKey)
+                VaultFolder.openOutput(ctx, thumbName(id)).use { out ->
+                    Crypto.encryptStreamWithKey(ByteArrayInputStream(thumbJpeg), out,
+                        compress = false, fileKey)
+                }
                 hasThumb = true
             }
             val wrapped = Crypto.b64(Crypto.encryptBytes(mk, fileKey))
-            val item = VaultItem(id, displayName, mime, kind, albumId, blob.length(),
+            val item = VaultItem(id, displayName, mime, kind, albumId, counting.count,
                 System.currentTimeMillis(), wrapped, hasThumb, durationMs)
             synchronized(this) { items.add(0, item); saveMeta() }
             return item
         } catch (t: Throwable) {
             // never leave a half-encrypted blob behind
-            try { blob.delete() } catch (_: Throwable) { }
-            try { thumbFile.delete() } catch (_: Throwable) { }
+            try { VaultFolder.delete(ctx, blobName(id)) } catch (_: Throwable) { }
+            try { VaultFolder.delete(ctx, thumbName(id)) } catch (_: Throwable) { }
             AppLog.error("import", "importStream failed kind=$kind", t)
             throw t
         } finally { Crypto.wipe(fileKey) }
-    }
-
-    private fun encryptThumbWithKey(jpeg: ByteArray, out: File, key: ByteArray) {
-        // chunked v2 format, same per-file key as the blob
-        Crypto.encryptStreamWithKey(ByteArrayInputStream(jpeg), out, compress = false, key)
     }
 
     private fun makeThumb(uri: Uri, kind: Kind): ByteArray? = try {
@@ -285,14 +327,19 @@ class VaultStore(val ctx: Context, val name: String) {
 
     fun thumbBytes(item: VaultItem): ByteArray? = try {
         if (!item.hasThumb) null
-        else Crypto.decryptToBytes(thumbFile(item), fileKey(item))
+        else VaultFolder.openInput(ctx, thumbName(item.id))?.use { input ->
+            ByteArrayOutputStream().also { Crypto.decryptStream(input, fileKey(item), it) }
+                .toByteArray()
+        }
     } catch (_: Exception) { null }
 
+    /** Stream-decrypt from the vault folder (SAF stream, bounded memory). */
     fun decryptTo(item: VaultItem, out: java.io.OutputStream) =
-        Crypto.decryptStream(blobFile(item), fileKey(item), out)
+        Crypto.decryptStream(VaultFolder.openInputOrThrow(ctx, blobName(item.id)),
+            fileKey(item), out)
 
     fun decryptBytes(item: VaultItem): ByteArray =
-        Crypto.decryptToBytes(blobFile(item), fileKey(item))
+        ByteArrayOutputStream().also { decryptTo(item, it) }.toByteArray()
 
     /** Decrypt to a private temp file for the mpv player. Caller deletes after use. */
     fun decryptToTemp(item: VaultItem): File {
@@ -311,7 +358,8 @@ class VaultStore(val ctx: Context, val name: String) {
     }
 
     fun deleteItem(item: VaultItem) {
-        Crypto.shred(blobFile(item)); Crypto.shred(thumbFile(item))
+        VaultFolder.shred(ctx, blobName(item.id))
+        VaultFolder.shred(ctx, thumbName(item.id))
         items.remove(item); saveMeta()
     }
 
@@ -321,10 +369,17 @@ class VaultStore(val ctx: Context, val name: String) {
 
     fun updateNote(item: VaultItem, text: String) {
         val key = fileKey(item)
+        val tmp = "${blobName(item.id)}.tmp-${System.nanoTime()}.enc"
         try {
-            Crypto.encryptStreamWithKey(
-                ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)),
-                blobFile(item), compress = true, key)
+            VaultFolder.openOutput(ctx, tmp).use { out ->
+                Crypto.encryptStreamWithKey(
+                    ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)),
+                    out, compress = true, key)
+            }
+            VaultFolder.replaceWithTmp(ctx, tmp, blobName(item.id))
+        } catch (t: Throwable) {
+            try { VaultFolder.delete(ctx, tmp) } catch (_: Throwable) { }
+            throw t
         } finally { Crypto.wipe(key) }
         saveMeta()
     }
@@ -345,26 +400,42 @@ class VaultStore(val ctx: Context, val name: String) {
     }
 
     // ---------- encrypted backup / restore ----------
-    /** Zip of the (already encrypted) vault + wrapped master record. PIN still required. */
+    /** Zip of the (already encrypted) vault + wrapped master record. PIN still required.
+     *  Reads from the vault folder; entry names stay the old meta.enc/blobs/<id>
+     *  layout so backups restore on old and new versions alike. */
     fun backupTo(out: java.io.OutputStream) {
         ZipOutputStream(out).use { zip ->
+            val rec = VaultFolder.record(ctx, name)
             val record = JSONObject().apply {
                 put("app", "LockMyX"); put("version", 1); put("vault", name)
-                put("salt", sp.getString("${name}_salt", ""))
-                put("wrapped", sp.getString("${name}_wrapped", ""))
-                put("iter", sp.getInt("${name}_iter", Crypto.PBKDF2_ITERATIONS))
+                put("salt", rec?.optString("salt") ?: sp.getString("${name}_salt", ""))
+                put("wrapped", rec?.optString("wrapped") ?: sp.getString("${name}_wrapped", ""))
+                put("iter", rec?.optInt("iter", Crypto.PBKDF2_ITERATIONS)
+                    ?: sp.getInt("${name}_iter", Crypto.PBKDF2_ITERATIONS))
                 put("pinlen", pinLength())
             }
             zip.putNextEntry(ZipEntry("lockmyx-backup.json"))
             zip.write(record.toString().toByteArray(Charsets.UTF_8)); zip.closeEntry()
-            dir.walkTopDown().filter { it.isFile }.forEach { f ->
-                zip.putNextEntry(ZipEntry(f.relativeTo(dir).path))
-                f.inputStream().use { it.copyTo(zip) }; zip.closeEntry()
+            fun addEntry(entry: String, folderName: String) {
+                VaultFolder.openInput(ctx, folderName)?.use { input ->
+                    zip.putNextEntry(ZipEntry(entry))
+                    input.copyTo(zip, 64 * 1024); zip.closeEntry()
+                }
+            }
+            addEntry("meta.enc", metaName)
+            VaultFolder.listNames(ctx, blobPrefix).forEach { fn ->
+                addEntry("blobs/" + fn.removePrefix(blobPrefix).removeSuffix(".enc"), fn)
+            }
+            VaultFolder.listNames(ctx, thumbPrefix).forEach { fn ->
+                addEntry("thumbs/" + fn.removePrefix(thumbPrefix).removeSuffix(".enc"), fn)
             }
         }
     }
 
-    /** Restore a backup into this vault slot. Returns false if the file is not ours. */
+    /** Restore a backup into this vault slot IN THE FOLDER. The zip is staged
+     *  internally first, copied to the folder with size+SHA-256 verification,
+     *  obsolete folder files removed, and the manifest key record switched
+     *  LAST. Returns false if the file is not ours. */
     fun restoreFrom(input: java.io.InputStream): Boolean {
         lock()
         val staging = File(ctx.filesDir, "${name}_restore_tmp")
@@ -388,32 +459,108 @@ class VaultStore(val ctx: Context, val name: String) {
             }
             val rec = record ?: return false
             if (rec.optString("app") != "LockMyX") return false
-            dir.deleteRecursively()
-            staging.renameTo(dir)
+            // map staged files to flat folder names
+            val mapped = mutableListOf<Pair<String, File>>()
+            File(staging, "meta.enc").takeIf { it.isFile }?.let { mapped += metaName to it }
+            File(staging, "blobs").listFiles()?.filter { it.isFile }?.forEach {
+                mapped += blobName(it.name) to it
+            }
+            File(staging, "thumbs").listFiles()?.filter { it.isFile }?.forEach {
+                mapped += thumbName(it.name) to it
+            }
+            mapped.forEach { (dest, src) ->
+                VaultFolder.copyVerified(ctx, dest) { src.inputStream() }
+            }
+            // remove folder files of this vault that the backup does not have
+            val keep = mapped.map { it.first }.toSet()
+            (VaultFolder.listNames(ctx, blobPrefix) + VaultFolder.listNames(ctx, thumbPrefix))
+                .filter { it !in keep }
+                .forEach { VaultFolder.shred(ctx, it) }
+            // key record last = commit point (folder manifest + internal mirror)
+            VaultFolder.saveRecord(ctx, name, rec.getString("salt"),
+                rec.getString("wrapped"),
+                rec.optInt("iter", Crypto.PBKDF2_ITERATIONS), rec.optInt("pinlen", 6))
             sp.edit()
                 .putString("${name}_salt", rec.getString("salt"))
                 .putString("${name}_wrapped", rec.getString("wrapped"))
                 .putInt("${name}_iter", rec.optInt("iter", Crypto.PBKDF2_ITERATIONS))
                 .putInt("${name}_pinlen", rec.optInt("pinlen", 6))
                 .apply()
+            staging.deleteRecursively()
+            AppLog.log("vault", "restore ok files=${mapped.size}")
             return true
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            AppLog.error("vault", "restore failed", t)
             staging.deleteRecursively(); return false
         }
     }
 }
 
-/** Intruder selfies: encrypted with a Keystore key so they can be taken while locked. */
+/**
+ * Intruder selfies. New ones hybrid-encrypt into the vault folder with the
+ * manifest public key (taken while locked, survives reinstall — see
+ * IntruderKeys). Old keystore-encrypted internal ones still list/read on the
+ * same install and were copied to the folder as intr_<ts>.enc at migration.
+ */
 object Intruders {
+    data class Entry(val name: String, val ts: Long, val inFolder: Boolean)
+
     private fun dir(ctx: Context) = File(ctx.filesDir, "intruders").apply { mkdirs() }
+
     fun save(ctx: Context, jpeg: ByteArray) {
-        val f = File(dir(ctx), "${System.currentTimeMillis()}.enc")
-        f.writeBytes(KeystoreKeys.encryptWithKey(KeystoreKeys.plainKey(), jpeg))
+        // SAF + RSA work off the camera callback thread
+        Thread { saveNow(ctx, jpeg) }.start()
     }
-    fun list(ctx: Context): List<File> =
-        dir(ctx).listFiles()?.sortedByDescending { it.name } ?: emptyList()
-    fun read(ctx: Context, f: File): ByteArray? = try {
-        KeystoreKeys.decryptWithKey(KeystoreKeys.plainKey(), f.readBytes())
+
+    private fun saveNow(ctx: Context, jpeg: ByteArray) {
+        val ts = System.currentTimeMillis()
+        val encrypted = IntruderKeys.encrypt(ctx, jpeg)
+        if (encrypted != null && VaultFolder.treeUri(ctx) != null) {
+            VaultFolder.openOutput(ctx, "intr_$ts.enc").use { it.write(encrypted); it.flush() }
+        } else {
+            // no folder public key yet (before first real unlock): keystore fallback
+            File(dir(ctx), "$ts.enc")
+                .writeBytes(KeystoreKeys.encryptWithKey(KeystoreKeys.plainKey(), jpeg))
+        }
+    }
+
+    fun list(ctx: Context): List<Entry> {
+        val out = mutableListOf<Entry>()
+        val seen = mutableSetOf<Long>()
+        try {
+            VaultFolder.listNames(ctx, "intr_").forEach { fn ->
+                val ts = fn.removePrefix("intr_").removeSuffix(".enc").toLongOrNull()
+                if (ts != null && seen.add(ts)) out += Entry(fn, ts, inFolder = true)
+            }
+        } catch (_: Throwable) { }
+        dir(ctx).listFiles()?.forEach { f ->
+            val ts = f.name.removeSuffix(".enc").toLongOrNull()
+            if (ts != null && seen.add(ts)) out += Entry(f.name, ts, inFolder = false)
+        }
+        return out.sortedByDescending { it.ts }
+    }
+
+    /** [masterKey] is the unlocked real-vault key (folder selfies need it). */
+    fun read(ctx: Context, entry: Entry, masterKey: ByteArray?): ByteArray? = try {
+        if (entry.inFolder) {
+            val data = VaultFolder.readBytes(ctx, entry.name)
+            // hybrid format first; migrated old keystore files as fallback
+            data?.let { IntruderKeys.decrypt(ctx, masterKey, it) }
+                ?: data?.let {
+                    try { KeystoreKeys.decryptWithKey(KeystoreKeys.plainKey(), it) }
+                    catch (_: Exception) { null }
+                }
+        } else {
+            val f = File(dir(ctx), entry.name)
+            if (f.exists()) KeystoreKeys.decryptWithKey(KeystoreKeys.plainKey(), f.readBytes())
+            else null
+        }
     } catch (_: Exception) { null }
-    fun clear(ctx: Context) { dir(ctx).listFiles()?.forEach { Crypto.shred(it) } }
+
+    fun clear(ctx: Context) {
+        try {
+            VaultFolder.listNames(ctx, "intr_").forEach { VaultFolder.shred(ctx, it) }
+        } catch (_: Throwable) { }
+        dir(ctx).listFiles()?.forEach { Crypto.shred(it) }
+    }
 }

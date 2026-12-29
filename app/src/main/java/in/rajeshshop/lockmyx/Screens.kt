@@ -415,7 +415,13 @@ fun VaultScreen(store: VaultStore, refreshKey: Int, onOpen: (VaultItem) -> Unit,
 
     if (noteDialog) NoteEditDialog("", "") { title, text ->
         noteDialog = false
-        if (text.isNotBlank() || title.isNotBlank()) { store.addNote(title, text, null); refresh() }
+        if (text.isNotBlank() || title.isNotBlank()) {
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                try { store.addNote(title, text, null) }
+                catch (t: Throwable) { AppLog.error("note", "add note failed", t) }
+                withContext(Dispatchers.Main) { refresh() }
+            }
+        }
     }
 }
 

@@ -91,35 +91,55 @@ object Crypto {
      * Memory use is bounded by one chunk regardless of file size.
      */
     fun encryptStream(input: InputStream, outFile: File, compress: Boolean): ByteArray {
+        outFile.parentFile?.mkdirs()
+        return BufferedOutputStream(outFile.outputStream(), 64 * 1024).use { out ->
+            encryptStream(input, out, compress)
+        }
+    }
+
+    /** Stream-encrypt into any [OutputStream] (e.g. a SAF vault-folder file).
+     *  Bounded memory. Caller owns/closes [out]. Returns the per-file key. */
+    fun encryptStream(input: InputStream, out: OutputStream, compress: Boolean): ByteArray {
         val fileKey = randomBytes(32)
-        encryptStreamWithKey(input, outFile, compress, fileKey)
+        encryptStreamWithKey(input, out, compress, fileKey)
         return fileKey
     }
 
     /** Same as [encryptStream] but with a caller-supplied key (thumbnails, notes). */
     fun encryptStreamWithKey(input: InputStream, outFile: File, compress: Boolean, fileKey: ByteArray) {
+        outFile.parentFile?.mkdirs()
+        BufferedOutputStream(outFile.outputStream(), 64 * 1024).use { out ->
+            encryptStreamWithKey(input, out, compress, fileKey)
+        }
+    }
+
+    /** Stream-encrypt with a caller-supplied key into any [OutputStream]. */
+    fun encryptStreamWithKey(input: InputStream, out: OutputStream, compress: Boolean, fileKey: ByteArray) {
         val prefix = randomBytes(8)
         val header = ByteArray(HEADER_BYTES)
         header[0] = FORMAT_V2.toByte()
         header[1] = if (compress) 1 else 0
         putBe32(header, 2, CHUNK_BYTES)
         prefix.copyInto(header, 6)
-        outFile.parentFile?.mkdirs()
-        BufferedOutputStream(outFile.outputStream(), 64 * 1024).use { raw ->
-            raw.write(header)
-            val chunkOut = ChunkEncryptOutputStream(raw, fileKey, header, prefix)
-            val sink: OutputStream = if (compress) GZIPOutputStream(chunkOut, 64 * 1024) else chunkOut
-            input.use { it.copyTo(sink, 64 * 1024) }
-            if (sink is GZIPOutputStream) sink.finish()
-            sink.flush()
-            chunkOut.finish()
-            raw.flush()
-        }
+        val raw = if (out is BufferedOutputStream) out else BufferedOutputStream(out, 64 * 1024)
+        raw.write(header)
+        val chunkOut = ChunkEncryptOutputStream(raw, fileKey, header, prefix)
+        val sink: OutputStream = if (compress) GZIPOutputStream(chunkOut, 64 * 1024) else chunkOut
+        input.use { it.copyTo(sink, 64 * 1024) }
+        if (sink is GZIPOutputStream) sink.finish()
+        sink.flush()
+        chunkOut.finish()
+        raw.flush()
     }
 
-    /** Stream-decrypt a v1 or v2 blob into [output]. Bounded memory. */
-    fun decryptStream(encFile: File, fileKey: ByteArray, output: OutputStream) {
-        BufferedInputStream(encFile.inputStream(), 64 * 1024).use { raw ->
+    /** Stream-decrypt a v1 or v2 blob file into [output]. Bounded memory. */
+    fun decryptStream(encFile: File, fileKey: ByteArray, output: OutputStream) =
+        decryptStream(encFile.inputStream(), fileKey, output)
+
+    /** Stream-decrypt a v1 or v2 blob from any [InputStream] (e.g. a SAF
+     *  vault-folder file) into [output]. Bounded memory; closes [input]. */
+    fun decryptStream(input: InputStream, fileKey: ByteArray, output: OutputStream) {
+        BufferedInputStream(input, 64 * 1024).use { raw ->
             val first = raw.read()
             if (first < 0) throw EOFException("Empty encrypted file")
             val compressed: Boolean

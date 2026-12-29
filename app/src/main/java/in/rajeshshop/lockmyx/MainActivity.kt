@@ -29,7 +29,7 @@ class LockMyXApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppLog.init(this)
-        AppLog.log("app", "LockMyX v1.2 started")
+        AppLog.log("app", "LockMyX v1.3 started")
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, e ->
             AppLog.error("crash", "Uncaught on ${thread.name}", e)
@@ -44,6 +44,8 @@ class MainActivity : ComponentActivity() {
         // no screenshots / recents preview of the vault
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val prefs = Prefs(this)
+        // folder settings mirror (theme etc.) before first composition
+        try { VaultFolder.applySettings(this) } catch (_: Throwable) { }
         val real = VaultStore(this, "vault")
         val fake = VaultStore(this, "fake")
         setContent {
@@ -62,16 +64,30 @@ class MainActivity : ComponentActivity() {
 }
 
 private sealed interface Route {
+    data object Folder : Route
     data object Setup : Route
     data object Unlock : Route
     data class Home(val store: VaultStore) : Route
 }
 
+/** Folder first (v1.3): no folder / permission lost / damaged manifest /
+ *  interrupted migration -> folder gate. Existing vault -> PIN unlock.
+ *  Marked empty folder -> create PIN. */
+private fun startRoute(ctx: android.content.Context, real: VaultStore): Route =
+    when (VaultFolder.currentState(ctx)) {
+        VaultFolder.FolderState.EXISTING_VAULT -> Route.Unlock
+        VaultFolder.FolderState.SKELETON ->
+            if (VaultFolder.legacyExists(ctx) && !VaultFolder.migratedFromInternal(ctx))
+                Route.Folder else Route.Setup
+        VaultFolder.FolderState.EMPTY ->
+            if (VaultFolder.legacyExists(ctx)) Route.Folder else Route.Folder
+        else -> Route.Folder
+    }.also { if (it == Route.Unlock || it == Route.Setup) VaultFolder.applySettings(ctx) }
+
 @Composable
 fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: () -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    var route by remember { mutableStateOf<Route>(
-        if (real.isSetup) Route.Unlock else Route.Setup) }
+    var route by remember { mutableStateOf<Route>(startRoute(ctx, real)) }
     var tab by remember { mutableStateOf(0) }
     var refreshKey by remember { mutableStateOf(0) }
     var openItem by remember { mutableStateOf<VaultItem?>(null) }
@@ -87,7 +103,7 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
             dir.listFiles()?.forEach { Crypto.shred(it) }
         }
         openItem = null; slideshow = null; pinFlow = null; tab = 0
-        route = if (real.isSetup) Route.Unlock else Route.Setup
+        route = startRoute(ctx, real)
     }
 
     // auto-lock when the app leaves the foreground
@@ -138,12 +154,20 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
     }
 
     when (val r = route) {
+        is Route.Folder -> FolderGateScreen(onReady = {
+            route = startRoute(ctx, real); onThemeChanged(); refresh()
+        })
         is Route.Setup -> PinSetupScreen(
             title = "Create PIN",
             subtitle = "Any number of digits — longer is safer.\nThis PIN encrypts your vault. There is no recovery.",
             onDone = { pin ->
-                real.setup(pin)
-                route = Route.Home(real); refresh()
+                try {
+                    real.setup(pin)
+                    route = Route.Home(real); refresh()
+                } catch (t: Throwable) {
+                    AppLog.error("vault", "setup failed", t)
+                    toast(ctx, "Could not create vault in folder: ${t.message}")
+                }
             })
         is Route.Unlock -> UnlockScreen(real, fake, prefs) { store ->
             tab = 0; route = Route.Home(store); refresh()
@@ -155,8 +179,13 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
                     BackHandler { pinFlow = null }
                     PinSetupScreen("New PIN", "Any number of digits — longer is safer.",
                         onDone = { pin ->
-                            store.changePin(pin); pinFlow = null
-                            toast(ctx, "PIN changed")
+                            try {
+                                store.changePin(pin); pinFlow = null
+                                toast(ctx, "PIN changed")
+                            } catch (t: Throwable) {
+                                AppLog.error("vault", "change PIN failed", t)
+                                toast(ctx, "PIN change failed, old PIN still works: ${t.message}")
+                            }
                         }, onCancel = { pinFlow = null })
                 }
                 pinFlow == "fakeOld" -> {
@@ -202,9 +231,9 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
                             store.items.filter { it.kind == Kind.PHOTO }
                                 .let { sortedItems(store, it) },
                             item.id, onBack = { openItem = null }, refresh = refresh)
-                        Kind.VIDEO, Kind.AUDIO -> MpvPlayerScreen(store, item) {
-                            openItem = null
-                        }
+                        Kind.VIDEO, Kind.AUDIO -> MpvPlayerScreen(store,
+                            sortedItems(store, store.items.filter { it.kind == item.kind }),
+                            item.id) { openItem = null }
                         Kind.DOC, Kind.NOTE -> DocViewerScreen(store, item,
                             onBack = { openItem = null }, refresh = refresh)
                     }

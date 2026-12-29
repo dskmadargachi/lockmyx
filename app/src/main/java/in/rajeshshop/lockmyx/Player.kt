@@ -3,8 +3,12 @@ package `in`.rajeshshop.lockmyx
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,8 +21,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -30,26 +36,53 @@ import java.io.File
 
 /**
  * Inbuilt mpv player (libmpv + FFmpeg) for video AND audio inside the vault.
- * The file is decrypted to a private cache temp file, played, then shredded.
- * No separate audio player — audio uses this same screen with a music tile.
+ * The file is stream-decrypted from the vault folder to a private cache temp
+ * file (bounded memory), played, then shredded. No separate audio player.
  *
- * libmpv 0.5.1 API note: MPVLib is a static Java wrapper (create/init/
- * command/getProperty... are static, format constants are MPVLib.MPV_FORMAT_*,
- * and EventObserver has six abstract methods, all implemented below).
- * The instance-style API (MPVLib.create() returning a player, MpvFormat)
- * only exists in libmpv 1.0.0+, which needs a newer AGP/Kotlin/compileSdk
- * than this project uses — see app/build.gradle.kts.
+ * Controls (Rajesh's order, v1.3) — ONLY: Previous, Play/Pause, Forward +10s,
+ * Next, Mute. Plus a thin seek bar with times. No speed/subtitle/rotate/etc.
+ * Controls auto-hide while playing; tap the video to show/hide them.
+ *
+ * libmpv 0.5.1 API note: MPVLib is a static Java wrapper. The instance-style
+ * API only exists in libmpv 1.0.0+, which needs a newer toolchain than this
+ * project uses — see app/build.gradle.kts.
  */
 @Composable
-fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
+fun MpvPlayerScreen(store: VaultStore, playlist: List<VaultItem>,
+                    startId: String, onBack: () -> Unit) {
+    var index by remember(startId) {
+        mutableStateOf(playlist.indexOfFirst { it.id == startId }.coerceAtLeast(0))
+    }
+    val item = playlist.getOrNull(index)
+    if (item == null) {
+        LaunchedEffect(Unit) { onBack() }
+        Box(Modifier.fillMaxSize().background(Color.Black))
+        return
+    }
+    // key() fully remounts mpv per track: temp file shredded, next decrypted.
+    key(item.id) {
+        MpvTrackScreen(
+            store = store, item = item,
+            hasPrev = index > 0, hasNext = index < playlist.size - 1,
+            onPrev = { if (index > 0) index-- },
+            onNext = { if (index < playlist.size - 1) index++ },
+            onEnded = { if (index < playlist.size - 1) index++ },
+            onBack = onBack)
+    }
+}
+
+@Composable
+private fun MpvTrackScreen(store: VaultStore, item: VaultItem,
+                           hasPrev: Boolean, hasNext: Boolean,
+                           onPrev: () -> Unit, onNext: () -> Unit,
+                           onEnded: () -> Unit, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var tempFile by remember { mutableStateOf<File?>(null) }
     var mpvReady by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
+    var muted by remember { mutableStateOf(false) }
     var position by remember { mutableStateOf(0.0) }
     var duration by remember { mutableStateOf(0.0) }
-    var speed by remember { mutableStateOf(1.0) }
-    var rotated by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var surface by remember { mutableStateOf<Surface?>(null) }
     var surfaceReady by remember { mutableStateOf(false) }
@@ -57,7 +90,17 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
     var decrypting by remember { mutableStateOf(true) }
     var loadStartedAt by remember { mutableStateOf(0L) }
     var softwareRetry by remember { mutableStateOf(false) }
+    var controlsVisible by remember { mutableStateOf(true) }
+    var endedHandled by remember { mutableStateOf(false) }
     val isAudio = item.kind == Kind.AUDIO
+
+    // auto-hide controls after 3s of playing; any tap brings them back
+    LaunchedEffect(controlsVisible, playing) {
+        if (controlsVisible && playing && !isAudio) {
+            delay(3000)
+            if (playing) controlsVisible = false
+        }
+    }
 
     val observer = remember {
         object : MPVLib.EventObserver {
@@ -79,7 +122,10 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                     8 -> AppLog.log("play", "mpv file loaded kind=${item.kind}")
                     7 -> {
                         AppLog.log("play", "mpv end-file pos=$position dur=$duration")
-                        if (duration > 0 && position >= duration - 1.5) playing = false
+                        if (duration > 0 && position >= duration - 1.5) {
+                            playing = false
+                            if (!endedHandled) { endedHandled = true; onEnded() }
+                        }
                     }
                 }
             }
@@ -96,8 +142,6 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
             MPVLib.create(ctx)
             MPVLib.setOptionString("vo", if (isAudio) "null" else "gpu")
             MPVLib.setOptionString("gpu-context", "android")
-            // Hardware decode first (mpv falls back to software per-codec);
-            // if nothing loads we retry once fully in software below.
             MPVLib.setOptionString("hwdec", "mediacodec-copy,mediacodec,no")
             MPVLib.setOptionString("cache", "yes")
             MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
@@ -123,8 +167,6 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
         }
     }
 
-    // Attach as soon as both mpv and the Surface exist (either may come first:
-    // decrypting the file takes time, so surfaceCreated can fire before init).
     LaunchedEffect(mpvReady, surface) {
         val s = surface
         if (mpvReady && s != null) MPVLib.attachSurface(s)
@@ -177,7 +219,6 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
         }
     }
 
-    // keep position fresh even if property events are sparse
     LaunchedEffect(mpvReady) {
         while (true) {
             delay(500)
@@ -189,17 +230,23 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFF0B0B12))) {
-        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
-            }
-            Text(item.name, color = Color.White, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, modifier = Modifier.weight(1f))
-            Text("mpv", color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold)
+    fun togglePlay() {
+        if (!mpvReady) return
+        // replay from the start if the track had finished
+        if (!playing && duration > 0 && position >= duration - 0.5) {
+            MPVLib.command(arrayOf("seek", "0", "absolute"))
+            endedHandled = false
         }
+        MPVLib.setPropertyBoolean("pause", playing)
+        controlsVisible = true
+    }
 
-        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        // ---- video / audio surface (tap toggles controls) ----
+        Box(Modifier.fillMaxSize().clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null) { controlsVisible = !controlsVisible },
+            contentAlignment = Alignment.Center) {
             if (isAudio) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(Modifier.size(150.dp).clip(RoundedCornerShape(28.dp))
@@ -208,7 +255,9 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                             modifier = Modifier.size(80.dp))
                     }
                     Spacer(Modifier.height(16.dp))
-                    Text(item.name, color = Color.White, fontSize = 16.sp)
+                    Text(item.name, color = Color.White, fontSize = 16.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 28.dp))
                 }
             } else {
                 AndroidView(factory = { c ->
@@ -230,95 +279,113 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                         })
                     }
                 }, modifier = Modifier.fillMaxSize())
-                if (!playing) {
-                    Box(Modifier.size(84.dp).clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.45f))
-                        .clickable { if (mpvReady) MPVLib.setPropertyBoolean("pause", false) },
-                        contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White,
-                            modifier = Modifier.size(48.dp))
-                    }
-                }
             }
             if (decrypting) Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator(color = Brand.Orange)
                 Spacer(Modifier.height(12.dp))
                 Text("Decrypting…", color = Color.White, fontSize = 14.sp)
             }
-            if (error != null) Text(error!!, color = Color(0xFFFCA5A5), modifier = Modifier.padding(20.dp))
+            if (error != null) Text(error!!, color = Color(0xFFFCA5A5),
+                modifier = Modifier.padding(20.dp))
         }
 
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
-            Slider(
-                value = if (duration > 0) (position / duration).toFloat().coerceIn(0f, 1f) else 0f,
-                onValueChange = { v -> if (duration > 0) position = v * duration },
-                onValueChangeFinished = {
-                    if (duration > 0 && mpvReady)
-                        MPVLib.command(arrayOf("seek", position.toString(), "absolute"))
-                },
-                colors = SliderDefaults.colors(thumbColor = Color.White,
-                    activeTrackColor = Brand.Orange, inactiveTrackColor = Color(0xFF475569)))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(fmtTime(position), color = Color(0xFFCBD5E1), fontSize = 13.sp)
-                Text(fmtTime(duration), color = Color(0xFFCBD5E1), fontSize = 13.sp)
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
+        // ---- top bar: back + title (auto-hides with controls) ----
+        AnimatedVisibility(visible = controlsVisible || !playing || isAudio,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter)) {
+            Row(Modifier.fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                PlayerRoundBtn(Icons.Filled.Replay10) {
-                    if (mpvReady) MPVLib.command(arrayOf("seek", "-10", "relative"))
+                IconButton(onClick = onBack, modifier = Modifier.size(52.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Color.White)
                 }
-                Spacer(Modifier.width(24.dp))
-                Box(Modifier.size(72.dp).clip(CircleShape).background(Brand.Orange)
-                    .clickable { if (mpvReady) MPVLib.setPropertyBoolean("pause", playing) },
-                    contentAlignment = Alignment.Center) {
-                    Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        if (playing) "Pause" else "Play", tint = Color.White,
-                        modifier = Modifier.size(38.dp))
+                Text(item.name, color = Color.White, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f))
+            }
+        }
+
+        // ---- bottom controls: seek + ONLY Prev / Play / +10s / Next / Mute ----
+        AnimatedVisibility(visible = controlsVisible || !playing || isAudio,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)) {
+            Column(Modifier.fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f))
+                .padding(horizontal = 18.dp, vertical = 12.dp)) {
+                // thin seek bar + times
+                Slider(
+                    value = if (duration > 0)
+                        (position / duration).toFloat().coerceIn(0f, 1f) else 0f,
+                    onValueChange = { v ->
+                        controlsVisible = true
+                        if (duration > 0) position = v * duration
+                    },
+                    onValueChangeFinished = {
+                        if (duration > 0 && mpvReady)
+                            MPVLib.command(arrayOf("seek", position.toString(), "absolute"))
+                    },
+                    colors = SliderDefaults.colors(
+                        thumbColor = Brand.Orange,
+                        activeTrackColor = Brand.Orange,
+                        inactiveTrackColor =
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth().height(28.dp))
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(fmtTime(position), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface)
+                    Text(fmtTime(duration), fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Spacer(Modifier.width(24.dp))
-                PlayerRoundBtn(Icons.Filled.Forward10) {
-                    if (mpvReady) MPVLib.command(arrayOf("seek", "10", "relative"))
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    PlayerBtn(Icons.Filled.SkipPrevious, "Previous", enabled = hasPrev) {
+                        controlsVisible = true; onPrev()
+                    }
+                    // big orange play/pause (Concept 4)
+                    Box(Modifier.size(72.dp).clip(CircleShape).background(Brand.Orange)
+                        .clickable { togglePlay() },
+                        contentAlignment = Alignment.Center) {
+                        Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            if (playing) "Pause" else "Play", tint = Color.White,
+                            modifier = Modifier.size(40.dp))
+                    }
+                    PlayerBtn(Icons.Filled.Forward10, "Forward 10 seconds") {
+                        controlsVisible = true
+                        if (mpvReady) MPVLib.command(arrayOf("seek", "10", "relative"))
+                    }
+                    PlayerBtn(Icons.Filled.SkipNext, "Next", enabled = hasNext) {
+                        controlsVisible = true; onNext()
+                    }
+                    PlayerBtn(
+                        if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                        if (muted) "Unmute" else "Mute") {
+                        controlsVisible = true
+                        muted = !muted
+                        if (mpvReady) MPVLib.setPropertyBoolean("mute", muted)
+                    }
                 }
             }
-            Spacer(Modifier.height(14.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                PlayerChip("Speed ${speed}x", Modifier.weight(1f)) {
-                    speed = when (speed) { 1.0 -> 1.25; 1.25 -> 1.5; 1.5 -> 2.0; 2.0 -> 0.5; else -> 1.0 }
-                    if (mpvReady) MPVLib.setPropertyDouble("speed", speed)
-                }
-                PlayerChip("Subtitles", Modifier.weight(1f)) {
-                    if (mpvReady) MPVLib.command(arrayOf("cycle", "sub"))
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                PlayerChip("Audio", Modifier.weight(1f)) {
-                    if (mpvReady) MPVLib.command(arrayOf("cycle", "audio"))
-                }
-                PlayerChip("Rotate", Modifier.weight(1f)) {
-                    rotated = !rotated
-                    if (mpvReady) MPVLib.setPropertyInt("video-rotate", if (rotated) 90 else 0)
-                }
-            }
-            Spacer(Modifier.height(8.dp))
         }
     }
 }
 
 @Composable
-private fun PlayerRoundBtn(icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) {
-    Box(Modifier.size(56.dp).clip(CircleShape).background(Color(0xFF1E293B))
-        .clickable { onClick() }, contentAlignment = Alignment.Center) {
-        Icon(icon, null, tint = Color.White, modifier = Modifier.size(28.dp))
-    }
-}
-
-@Composable
-private fun PlayerChip(label: String, modifier: Modifier, onClick: () -> Unit) {
-    Box(modifier.clip(RoundedCornerShape(14.dp)).background(Color(0xFF1E293B))
-        .clickable { onClick() }.padding(vertical = 14.dp), contentAlignment = Alignment.Center) {
-        Text(label, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+private fun PlayerBtn(icon: ImageVector, label: String,
+                      enabled: Boolean = true, onClick: () -> Unit) {
+    val tint = if (enabled) MaterialTheme.colorScheme.onSurface
+               else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+    Box(Modifier.size(58.dp).clip(CircleShape)
+        .background(MaterialTheme.colorScheme.surfaceVariant.copy(
+            alpha = if (enabled) 0.75f else 0.35f))
+        .clickable(enabled = enabled) { onClick() },
+        contentAlignment = Alignment.Center) {
+        Icon(icon, label, tint = tint, modifier = Modifier.size(30.dp))
     }
 }
 
