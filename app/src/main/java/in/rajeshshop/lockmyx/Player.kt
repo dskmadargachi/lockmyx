@@ -54,6 +54,9 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
     var surface by remember { mutableStateOf<Surface?>(null) }
     var surfaceReady by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
+    var decrypting by remember { mutableStateOf(true) }
+    var loadStartedAt by remember { mutableStateOf(0L) }
+    var softwareRetry by remember { mutableStateOf(false) }
     val isAudio = item.kind == Kind.AUDIO
 
     val observer = remember {
@@ -70,18 +73,35 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                 if (property == "pause") playing = !value
             }
             override fun eventProperty(property: String, value: String) { }
-            override fun event(eventId: Int) { }
+            override fun event(eventId: Int) {
+                // mpv event ids: 7 = END_FILE, 8 = FILE_LOADED
+                when (eventId) {
+                    8 -> AppLog.log("play", "mpv file loaded kind=${item.kind}")
+                    7 -> {
+                        AppLog.log("play", "mpv end-file pos=$position dur=$duration")
+                        if (duration > 0 && position >= duration - 1.5) playing = false
+                    }
+                }
+            }
         }
     }
 
     LaunchedEffect(item.id) {
         try {
+            AppLog.log("play", "open kind=${item.kind} mime=${item.mime} " +
+                "ext=${item.name.substringAfterLast('.', "?")} size=${item.size}")
             val f = withContext(Dispatchers.IO) { store.decryptToTemp(item) }
+            decrypting = false
             tempFile = f
             MPVLib.create(ctx)
             MPVLib.setOptionString("vo", if (isAudio) "null" else "gpu")
             MPVLib.setOptionString("gpu-context", "android")
-            MPVLib.setOptionString("hwdec", "mediacodec-copy")
+            // Hardware decode first (mpv falls back to software per-codec);
+            // if nothing loads we retry once fully in software below.
+            MPVLib.setOptionString("hwdec", "mediacodec-copy,mediacodec,no")
+            MPVLib.setOptionString("cache", "yes")
+            MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
+            MPVLib.setOptionString("audio-file-auto", "no")
             MPVLib.setOptionString("ao", "audiotrack")
             MPVLib.setOptionString("force-window", "no")
             MPVLib.init()
@@ -92,10 +112,14 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
             mpvReady = true
             if (isAudio) {
                 MPVLib.command(arrayOf("loadfile", f.absolutePath)); loaded = true
+                loadStartedAt = System.currentTimeMillis()
             }
             playing = true
-        } catch (e: Exception) {
-            error = "Could not play: ${e.message}"
+        } catch (t: Throwable) {
+            decrypting = false
+            AppLog.error("play", "open failed kind=${item.kind} mime=${item.mime}", t)
+            error = "Could not play this file. Reason saved in Settings > Log. " +
+                "You can Export it and open it in another player."
         }
     }
 
@@ -110,6 +134,7 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
         val f = tempFile
         if (mpvReady && f != null && surfaceReady && !loaded) {
             MPVLib.command(arrayOf("loadfile", f.absolutePath)); loaded = true
+            loadStartedAt = System.currentTimeMillis()
         }
     }
 
@@ -119,6 +144,36 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
             try { MPVLib.command(arrayOf("stop")) } catch (_: Exception) { }
             try { MPVLib.destroy() } catch (_: Exception) { }
             tempFile?.let { Crypto.shred(it) }
+        }
+    }
+
+    LaunchedEffect(loaded, duration, softwareRetry) {
+        if (loaded && duration <= 0.0 && loadStartedAt > 0) {
+            delay(9000)
+            if (duration <= 0.0 && error == null) {
+                val f = tempFile
+                if (!softwareRetry && f != null && mpvReady) {
+                    softwareRetry = true
+                    AppLog.log("play", "no duration after 9s, retrying software decode " +
+                        "kind=${item.kind} mime=${item.mime}")
+                    try {
+                        MPVLib.setPropertyString("hwdec", "no")
+                        MPVLib.command(arrayOf("loadfile", f.absolutePath))
+                        loadStartedAt = System.currentTimeMillis()
+                    } catch (t: Throwable) {
+                        AppLog.error("play", "software retry failed", t)
+                    }
+                } else {
+                    AppLog.error("play", "mpv could not load kind=${item.kind} " +
+                        "mime=${item.mime} ext=${item.name.substringAfterLast('.', "?")} " +
+                        "size=${item.size} (unsupported codec/container or corrupt file)",
+                        RuntimeException("mpv load timeout, duration=0"))
+                    error = "This video could not be played (unsupported codec or " +
+                        "damaged file). Reason saved in Settings > Log. " +
+                        "Export it to try another player."
+                    playing = false
+                }
+            }
         }
     }
 
@@ -185,17 +240,21 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                     }
                 }
             }
+            if (decrypting) Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Brand.Orange)
+                Spacer(Modifier.height(12.dp))
+                Text("Decrypting…", color = Color.White, fontSize = 14.sp)
+            }
             if (error != null) Text(error!!, color = Color(0xFFFCA5A5), modifier = Modifier.padding(20.dp))
         }
 
         Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
             Slider(
                 value = if (duration > 0) (position / duration).toFloat().coerceIn(0f, 1f) else 0f,
-                onValueChange = { v ->
-                    if (duration > 0) {
-                        position = v * duration
-                        if (mpvReady) MPVLib.command(arrayOf("seek", (v * duration).toString(), "absolute"))
-                    }
+                onValueChange = { v -> if (duration > 0) position = v * duration },
+                onValueChangeFinished = {
+                    if (duration > 0 && mpvReady)
+                        MPVLib.command(arrayOf("seek", position.toString(), "absolute"))
                 },
                 colors = SliderDefaults.colors(thumbColor = Color.White,
                     activeTrackColor = Brand.Orange, inactiveTrackColor = Color(0xFF475569)))

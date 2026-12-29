@@ -12,7 +12,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -26,7 +29,7 @@ class LockMyXApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppLog.init(this)
-        AppLog.log("app", "LockMyX v1.1 started")
+        AppLog.log("app", "LockMyX v1.2 started")
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, e ->
             AppLog.error("crash", "Uncaught on ${thread.name}", e)
@@ -74,6 +77,7 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
     var openItem by remember { mutableStateOf<VaultItem?>(null) }
     var slideshow by remember { mutableStateOf<List<VaultItem>?>(null) }
     var pinFlow by remember { mutableStateOf<String?>(null) } // "change" | "fake"
+    var confirmLock by remember { mutableStateOf(false) }
     val refresh: () -> Unit = { refreshKey++ }
 
     fun lockNow() {
@@ -205,7 +209,23 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
                             onBack = { openItem = null }, refresh = refresh)
                     }
                 }
-                else -> Column(Modifier.fillMaxSize()) {
+                else -> {
+                    // Back: other tabs go to Vault tab; only Vault (home) back
+                    // asks to lock. Player/viewer/album/settings handle their
+                    // own back above/inside, so back never exits mid-vault.
+                    BackHandler {
+                        if (tab != 0) tab = 0 else confirmLock = true
+                    }
+                    if (confirmLock) AlertDialog(
+                        onDismissRequest = { confirmLock = false },
+                        title = { Text("Lock vault?") },
+                        text = { Text("The vault will lock and need your PIN again.") },
+                        confirmButton = { TextButton(onClick = {
+                            confirmLock = false; lockNow()
+                        }) { Text("Lock") } },
+                        dismissButton = { TextButton(onClick = { confirmLock = false }) {
+                            Text("Cancel") } })
+                    Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f)) {
                         when (tab) {
                             0 -> VaultScreen(store, refreshKey,
@@ -223,6 +243,7 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
                         }
                     }
                     BottomNav(tab) { tab = it }
+                    }
                 }
             }
         }

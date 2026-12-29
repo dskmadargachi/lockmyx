@@ -18,8 +18,8 @@ android {
         applicationId = "in.rajeshshop.lockmyx"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
         // libmpv ships all ABIs; keep the APK lean for phones
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }

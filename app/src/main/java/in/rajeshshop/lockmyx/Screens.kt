@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
@@ -212,6 +213,7 @@ fun ItemGrid(store: VaultStore, list: List<VaultItem>, onOpen: (VaultItem) -> Un
     var moveDialog by remember { mutableStateOf(false) }
     var deleteDialog by remember { mutableStateOf(false) }
     val selectionMode = selected.isNotEmpty()
+    BackHandler(enabled = selectionMode) { selected = emptySet() }
 
     Column {
         if (selectionMode) {
@@ -335,6 +337,7 @@ fun VaultScreen(store: VaultStore, refreshKey: Int, onOpen: (VaultItem) -> Unit,
     var addMenu by remember { mutableStateOf(false) }
     var noteDialog by remember { mutableStateOf(false) }
     val import = rememberImporter(store, { null }, refresh)
+    BackHandler(enabled = searching) { searching = false; query = "" }
 
     val filters = listOf("All", "Photos", "Videos", "Docs", "Audio", "Notes")
     val kinds = listOf(null, Kind.PHOTO, Kind.VIDEO, Kind.DOC, Kind.AUDIO, Kind.NOTE)
@@ -452,6 +455,10 @@ fun AlbumsScreen(store: VaultStore, refreshKey: Int, onOpen: (VaultItem) -> Unit
     val shownAlbums = albumsAll.filter { it.parentId == current?.id }
     val shownItems = if (current == null) emptyList()
         else sortedItems(store, itemsAll.filter { it.albumId == current.id })
+    // Back inside an album goes to its parent album / album list, not exit.
+    BackHandler(enabled = current != null) {
+        openAlbum = albumsAll.firstOrNull { it.id == current?.parentId }
+    }
 
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 16.dp, top = 18.dp),

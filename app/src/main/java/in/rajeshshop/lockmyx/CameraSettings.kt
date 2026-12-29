@@ -3,6 +3,7 @@ package `in`.rajeshshop.lockmyx
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
@@ -341,7 +342,7 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
             onLockNow()
         } }
         item {
-            Text("LockMyX v1.1 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player",
+            Text("LockMyX v1.2 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                 modifier = Modifier.padding(20.dp))
         }
@@ -408,6 +409,9 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
         confirmButton = {},
         dismissButton = { TextButton(onClick = { fakeMenu = false }) { Text("Cancel") } })
 
+    BackHandler(enabled = intruderList || logOpen) {
+        intruderList = false; logOpen = false; tick++; Unit
+    }
     if (intruderList) IntruderScreen(prefs,
         onClose = { intruderList = false; tick++; Unit })
     if (logOpen) LogScreen { logOpen = false }

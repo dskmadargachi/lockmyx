@@ -246,13 +246,8 @@ class VaultStore(val ctx: Context, val name: String) {
     }
 
     private fun encryptThumbWithKey(jpeg: ByteArray, out: File, key: ByteArray) {
-        // same on-disk format as Crypto.encryptStream but with the item's key
-        val nonce = Crypto.randomBytes(12)
-        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
-            javax.crypto.spec.SecretKeySpec(key, "AES"),
-            javax.crypto.spec.GCMParameterSpec(128, nonce))
-        out.outputStream().use { it.write(0); it.write(nonce); it.write(cipher.doFinal(jpeg)) }
+        // chunked v2 format, same per-file key as the blob
+        Crypto.encryptStreamWithKey(ByteArrayInputStream(jpeg), out, compress = false, key)
     }
 
     private fun makeThumb(uri: Uri, kind: Kind): ByteArray? = try {
@@ -304,7 +299,14 @@ class VaultStore(val ctx: Context, val name: String) {
         val tmpDir = File(ctx.cacheDir, "play").apply { mkdirs() }
         val ext = item.name.substringAfterLast('.', "bin")
         val f = File(tmpDir, "${item.id}.$ext")
-        f.outputStream().use { decryptTo(item, it) }
+        try {
+            f.outputStream().use { decryptTo(item, it) }
+        } catch (t: Throwable) {
+            // never hand mpv a partial/unverified file (legacy v1 tag check is at EOF)
+            try { f.delete() } catch (_: Throwable) { }
+            AppLog.error("play", "decryptToTemp failed kind=${item.kind}", t)
+            throw t
+        }
         return f
     }
 
@@ -319,16 +321,12 @@ class VaultStore(val ctx: Context, val name: String) {
 
     fun updateNote(item: VaultItem, text: String) {
         val key = fileKey(item)
-        val nonce = Crypto.randomBytes(12)
-        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
-            javax.crypto.spec.SecretKeySpec(key, "AES"),
-            javax.crypto.spec.GCMParameterSpec(128, nonce))
-        val gz = ByteArrayOutputStream().also { o ->
-            java.util.zip.GZIPOutputStream(o).use { it.write(text.toByteArray(Charsets.UTF_8)) }
-        }.toByteArray()
-        blobFile(item).outputStream().use { it.write(1); it.write(nonce); it.write(cipher.doFinal(gz)) }
-        Crypto.wipe(key); saveMeta()
+        try {
+            Crypto.encryptStreamWithKey(
+                ByteArrayInputStream(text.toByteArray(Charsets.UTF_8)),
+                blobFile(item), compress = true, key)
+        } finally { Crypto.wipe(key) }
+        saveMeta()
     }
 
     // ---------- albums ----------
