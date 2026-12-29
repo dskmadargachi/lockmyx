@@ -597,9 +597,9 @@ fun PhotoViewerScreen(store: VaultStore, photos: List<VaultItem>, startId: Strin
             if (b == null) CircularProgressIndicator(color = Brand.Orange)
             else androidx.compose.ui.viewinterop.AndroidView(factory = { c ->
                 com.github.chrisbanes.photoview.PhotoView(c).apply {
-                    com.bumptech.glide.Glide.with(c).load(b).into(this)
+                    com.bumptech.glide.Glide.with(c).load(b).into(this as android.widget.ImageView)
                 }
-            }, update = { pv -> com.bumptech.glide.Glide.with(pv.context).load(b).into(pv) },
+            }, update = { pv -> com.bumptech.glide.Glide.with(pv.context).load(b).into(pv as android.widget.ImageView) },
                 modifier = Modifier.fillMaxSize())
             if (index > 0) IconButton(onClick = { index-- },
                 modifier = Modifier.align(Alignment.CenterStart).padding(6.dp)

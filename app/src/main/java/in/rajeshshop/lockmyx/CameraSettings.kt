@@ -323,11 +323,11 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
         item { SettingsRow(Icons.Filled.DeleteForever, "Shredder",
             if (prefs.shredOriginals) "Ask to delete originals after import"
             else "Delete originals after import: off") {
-            prefs.shredOriginals = !prefs.shredOriginals; tick++
+            prefs.shredOriginals = !prefs.shredOriginals; tick++; Unit
         } }
         item { SettingsRow(Icons.Filled.ScreenRotation, "Flip / shake to lock",
             if (prefs.flipShakeLock) "On" else "Off") {
-            prefs.flipShakeLock = !prefs.flipShakeLock; tick++
+            prefs.flipShakeLock = !prefs.flipShakeLock; tick++; Unit
         } }
         item { SettingsRow(Icons.Filled.DarkMode, "Theme",
             when { prefs.followSystemTheme -> "System"
@@ -348,10 +348,10 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
             listOf(0 to "Immediately", 30 to "After 30 seconds",
                 60 to "After 1 minute", 300 to "After 5 minutes").forEach { (sec, label) ->
                 Row(Modifier.fillMaxWidth().clickable {
-                    prefs.autoLockSec = sec; autoLockDialog = false; tick++
+                    prefs.autoLockSec = sec; autoLockDialog = false; tick++; Unit
                 }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     RadioButton(prefs.autoLockSec == sec, onClick = {
-                        prefs.autoLockSec = sec; autoLockDialog = false; tick++
+                        prefs.autoLockSec = sec; autoLockDialog = false; tick++; Unit
                     }, colors = RadioButtonDefaults.colors(selectedColor = Brand.Orange))
                     Text(label)
                 }
@@ -396,7 +396,7 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
             TextButton(onClick = { fakeMenu = false; onFakeSetup() }) {
                 Text("Change fake PIN", color = Brand.Orange) }
             TextButton(onClick = {
-                fake.destroy(); fakeMenu = false; tick++
+                fake.destroy(); fakeMenu = false; tick++; Unit
                 toast(ctx, "Fake vault removed")
             }) { Text("Remove fake vault", color = MaterialTheme.colorScheme.error) }
         } },
@@ -404,7 +404,7 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
         dismissButton = { TextButton(onClick = { fakeMenu = false }) { Text("Cancel") } })
 
     if (intruderList) IntruderScreen(prefs,
-        onClose = { intruderList = false; tick++ })
+        onClose = { intruderList = false; tick++; Unit })
 }
 
 @Composable
@@ -424,7 +424,7 @@ fun IntruderScreen(prefs: Prefs, onClose: () -> Unit) {
                 Text("Intruder selfie", fontSize = 20.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f))
                 Switch(prefs.intruderOn, onCheckedChange = { on ->
-                    prefs.intruderOn = on; tick++
+                    prefs.intruderOn = on; tick++; Unit
                     if (on && ContextCompat.checkSelfPermission(ctx,
                             Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
                         permLauncher.launch(Manifest.permission.CAMERA)
