@@ -106,7 +106,7 @@ fun PrivateCameraScreen(store: VaultStore, refresh: () -> Unit) {
                  "they never appear in the gallery.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
             Spacer(Modifier.height(20.dp))
-            Button(onClick = { permLauncher.launch(arrayOf(
+            Button(onClick = { PickerGuard.begin(); permLauncher.launch(arrayOf(
                 Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)) },
                 colors = ButtonDefaults.buttonColors(containerColor = Brand.Orange)) {
                 Text("Allow camera")
@@ -259,11 +259,13 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
     var autoLockDialog by remember { mutableStateOf(false) }
     var themeDialog by remember { mutableStateOf(false) }
     var intruderList by remember { mutableStateOf(false) }
+    var logOpen by remember { mutableStateOf(false) }
     var fakeMenu by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
 
     val backupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        PickerGuard.end()
         if (uri != null) scope.launch(Dispatchers.IO) {
             try {
                 ctx.contentResolver.openOutputStream(uri)?.use { store.backupTo(it) }
@@ -277,6 +279,7 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
     }
     val restoreLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()) { uri ->
+        PickerGuard.end()
         if (uri != null) scope.launch(Dispatchers.IO) {
             val ok = try {
                 ctx.contentResolver.openInputStream(uri)?.use { store.restoreFrom(it) } ?: false
@@ -310,13 +313,13 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
             }) { autoLockDialog = true } }
         item { SettingsRow(Icons.Filled.CloudUpload, "Cloud backup",
             "Google Drive (choose Drive in the picker)") {
-            backupLauncher.launch("lockmyx-backup.zip")
+            PickerGuard.begin(); backupLauncher.launch("lockmyx-backup.zip")
         } }
         item { SettingsRow(Icons.Filled.Backup, "Encrypted backup",
-            "Save backup file anywhere") { backupLauncher.launch("lockmyx-backup.zip") } }
+            "Save backup file anywhere") { PickerGuard.begin(); backupLauncher.launch("lockmyx-backup.zip") } }
         item { SettingsRow(Icons.Filled.Restore, "Restore backup",
             "From Drive or a backup file") {
-            restoreLauncher.launch(arrayOf("*/*"))
+            PickerGuard.begin(); restoreLauncher.launch(arrayOf("*/*"))
         } }
         item { SettingsRow(Icons.Filled.Pin, "Change PIN",
             "Any number of digits") { onChangePin() } }
@@ -332,11 +335,13 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
         item { SettingsRow(Icons.Filled.DarkMode, "Theme",
             when { prefs.followSystemTheme -> "System"
                    prefs.darkMode -> "Dark"; else -> "Light" }) { themeDialog = true } }
+        item { SettingsRow(Icons.Filled.Article, "Log",
+            "Crash, error and import log — copy or share") { logOpen = true } }
         item { SettingsRow(Icons.Filled.Lock, "Lock now", "Erase key and lock the vault") {
             onLockNow()
         } }
         item {
-            Text("LockMyX v1.0 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player",
+            Text("LockMyX v1.1 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                 modifier = Modifier.padding(20.dp))
         }
@@ -405,6 +410,7 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
 
     if (intruderList) IntruderScreen(prefs,
         onClose = { intruderList = false; tick++; Unit })
+    if (logOpen) LogScreen { logOpen = false }
 }
 
 @Composable
@@ -427,7 +433,7 @@ fun IntruderScreen(prefs: Prefs, onClose: () -> Unit) {
                     prefs.intruderOn = on; tick++; Unit
                     if (on && ContextCompat.checkSelfPermission(ctx,
                             Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
-                        permLauncher.launch(Manifest.permission.CAMERA)
+                        PickerGuard.begin(); permLauncher.launch(Manifest.permission.CAMERA)
                 }, colors = SwitchDefaults.colors(checkedThumbColor = Color.White,
                     checkedTrackColor = Brand.Orange))
             }
@@ -471,6 +477,58 @@ fun IntruderScreen(prefs: Prefs, onClose: () -> Unit) {
                     colors = ButtonDefaults.buttonColors(containerColor = Brand.Orange),
                     modifier = Modifier.align(Alignment.CenterHorizontally)
                         .padding(bottom = 20.dp)) { Text("Delete all intruder photos") }
+            }
+        }
+    }
+}
+
+
+@Composable
+fun LogScreen(onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    var text by remember { mutableStateOf(AppLog.read()) }
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column {
+            Row(Modifier.fillMaxWidth().padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onClose) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                }
+                Text("Log", fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f))
+                IconButton(onClick = { text = AppLog.read() }) {
+                    Icon(Icons.Filled.Refresh, "Refresh")
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = {
+                    val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                        as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("LockMyX log", text))
+                    toast(ctx, "Log copied")
+                }, colors = ButtonDefaults.buttonColors(containerColor = Brand.Orange),
+                    modifier = Modifier.weight(1f)) { Text("Copy log") }
+                Button(onClick = {
+                    val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(android.content.Intent.EXTRA_SUBJECT, "LockMyX log")
+                        putExtra(android.content.Intent.EXTRA_TEXT, text)
+                    }
+                    PickerGuard.begin(); ctx.startActivity(android.content.Intent.createChooser(send, "Share log"))
+                }, colors = ButtonDefaults.buttonColors(containerColor = Brand.Orange),
+                    modifier = Modifier.weight(1f)) { Text("Share log") }
+                OutlinedButton(onClick = { AppLog.clear(); text = AppLog.read() },
+                    modifier = Modifier.weight(1f)) { Text("Clear") }
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                .verticalScroll(rememberScrollState()).padding(12.dp)) {
+                Text(text, fontSize = 11.sp,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurface)
             }
         }
     }

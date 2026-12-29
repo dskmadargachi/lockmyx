@@ -94,17 +94,29 @@ fun rememberImporter(store: VaultStore, albumId: () -> String?, onDone: () -> Un
     var pendingDelete by remember { mutableStateOf<List<Uri>>(emptyList()) }
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        PickerGuard.end()
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
-            var ok = 0
-            withContext(Dispatchers.IO) {
-                uris.forEach { uri -> try {
-                    if (store.importUri(uri, albumId()) != null) ok++
-                } catch (_: Exception) { } }
+        toast(ctx, "Importing ${uris.size} file(s)…")
+        // App-level scope: import must survive recomposition/navigation.
+        // catch Throwable (not just Exception) so an OutOfMemoryError on a
+        // huge file shows a message instead of crashing the app.
+        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            var ok = 0; var failed = 0; var lastError: String? = null
+            uris.forEach { uri -> try {
+                if (store.importUri(uri, albumId()) != null) ok++ else failed++
+            } catch (t: Throwable) {
+                failed++; lastError = t.message
+                AppLog.error("import", "file import failed", t)
+            } }
+            withContext(Dispatchers.Main) {
+                toast(ctx, when {
+                    failed == 0 -> "$ok file(s) encrypted into vault"
+                    ok == 0 -> "Import failed: ${lastError ?: "unknown error"} (see Settings > Log)"
+                    else -> "$ok imported, $failed failed (see Settings > Log)"
+                })
+                onDone()
+                if (ok > 0 && store.prefs.shredOriginals) pendingDelete = uris
             }
-            toast(ctx, "$ok file(s) encrypted into vault")
-            onDone()
-            if (store.prefs.shredOriginals) pendingDelete = uris
         }
     }
     if (pendingDelete.isNotEmpty()) {
@@ -132,7 +144,7 @@ fun rememberImporter(store: VaultStore, albumId: () -> String?, onDone: () -> Un
             dismissButton = { TextButton(onClick = { pendingDelete = emptyList() }) {
                 Text("Keep") } })
     }
-    return { launcher.launch(arrayOf("*/*")) }
+    return { PickerGuard.begin(); launcher.launch(arrayOf("*/*")) }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -300,7 +312,7 @@ fun shareItems(ctx: android.content.Context, store: VaultStore, chosen: List<Vau
                 android.content.Intent.EXTRA_STREAM, ArrayList(uris))
         }
         intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        ctx.startActivity(android.content.Intent.createChooser(intent, "Share from LockMyX")
+        PickerGuard.begin(); ctx.startActivity(android.content.Intent.createChooser(intent, "Share from LockMyX")
             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
     } catch (e: Exception) { toast(ctx, "Share failed: ${e.message}") }
 }
@@ -661,6 +673,7 @@ fun rememberExporter(store: VaultStore, item: VaultItem): () -> Unit {
     val scope = rememberCoroutineScope()
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(item.mime)) { uri ->
+        PickerGuard.end()
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
             try {
@@ -671,7 +684,7 @@ fun rememberExporter(store: VaultStore, item: VaultItem): () -> Unit {
             }
         }
     }
-    return { launcher.launch(item.name) }
+    return { PickerGuard.begin(); launcher.launch(item.name) }
 }
 
 /** Document / note viewer. Text shown directly, PDF pages rendered, others export. */

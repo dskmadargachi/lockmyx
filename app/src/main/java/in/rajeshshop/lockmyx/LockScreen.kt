@@ -11,6 +11,8 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -48,52 +51,57 @@ fun LockTile(size: Int = 84) {
 }
 
 @Composable
-fun PinDots(entered: Int, total: Int) {
-    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        repeat(maxOf(total, entered).coerceAtLeast(4)) { i ->
-            Box(Modifier.size(14.dp).clip(CircleShape)
-                .then(if (i < entered) Modifier.background(Brand.Orange)
-                      else Modifier.border(2.dp, MaterialTheme.colorScheme.onSurfaceVariant, CircleShape)))
-        }
-    }
+fun PinCount(entered: Int) {
+    // No dots (Rajesh's order) — just how many digits are entered.
+    Text(if (entered == 0) " " else "$entered digit(s) entered",
+        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
 }
 
 @Composable
 fun PinPad(onDigit: (Char) -> Unit, onBack: () -> Unit, onEnter: () -> Unit,
            enterEnabled: Boolean = true) {
     val rows = listOf(listOf('1', '2', '3'), listOf('4', '5', '6'), listOf('7', '8', '9'))
-    Column(horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        rows.forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
-                row.forEach { d -> PadKey(d.toString()) { onDigit(d) } }
+    BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val spacing = if (maxWidth < 340.dp) 14.dp else 24.dp
+        // 3 keys + 2 gaps must fit the screen; keys stay big (>=56dp tap
+        // target) on small phones and cap at 84dp on large ones.
+        val key = ((maxWidth - spacing * 2) / 3).coerceIn(56.dp, 84.dp)
+        Column(horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            rows.forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(spacing)) {
+                    row.forEach { d -> PadKey(d.toString(), key) { onDigit(d) } }
+                }
             }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(28.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            // orange enter (PIN can be any length, so entry is confirmed here)
-            Box(Modifier.size(72.dp).clip(CircleShape)
-                .background(if (enterEnabled) Brand.Orange else Brand.Orange.copy(alpha = 0.35f))
-                .clickable(enabled = enterEnabled) { onEnter() },
-                contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Check, "Enter", tint = Color.White, modifier = Modifier.size(30.dp))
-            }
-            PadKey("0") { onDigit('0') }
-            Box(Modifier.size(72.dp).clip(CircleShape).clickable { onBack() },
-                contentAlignment = Alignment.Center) {
-                Icon(Icons.Filled.Backspace, "Delete",
-                    tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(28.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(spacing),
+                verticalAlignment = Alignment.CenterVertically) {
+                // orange enter (PIN can be any length, entry confirmed here;
+                // no auto-unlock — the user must press ✓)
+                Box(Modifier.size(key).clip(CircleShape)
+                    .background(if (enterEnabled) Brand.Orange else Brand.Orange.copy(alpha = 0.35f))
+                    .clickable(enabled = enterEnabled) { onEnter() },
+                    contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.Check, "Enter", tint = Color.White,
+                        modifier = Modifier.size(key * 0.42f))
+                }
+                PadKey("0", key) { onDigit('0') }
+                Box(Modifier.size(key).clip(CircleShape).clickable { onBack() },
+                    contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.Backspace, "Delete",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(key * 0.4f))
+                }
             }
         }
     }
 }
 
 @Composable
-private fun PadKey(label: String, onClick: () -> Unit) {
-    Box(Modifier.size(72.dp).clip(CircleShape)
+private fun PadKey(label: String, size: androidx.compose.ui.unit.Dp, onClick: () -> Unit) {
+    Box(Modifier.size(size).clip(CircleShape)
         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
-        Text(label, fontSize = 30.sp, fontWeight = FontWeight.SemiBold,
+        Text(label, fontSize = (size.value * 0.42f).sp, fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface)
     }
 }
@@ -131,19 +139,22 @@ fun PinSetupScreen(title: String, subtitle: String, onDone: (String) -> Unit,
         }
     }
 
+    val compact = LocalConfiguration.current.screenHeightDp < 640
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
-        .padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Spacer(Modifier.height(48.dp))
-        LockTile()
-        Spacer(Modifier.height(20.dp))
+        .verticalScroll(rememberScrollState())
+        .padding(horizontal = 24.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Spacer(Modifier.height(if (compact) 8.dp else 40.dp))
+        LockTile(if (compact) 56 else 84)
+        Spacer(Modifier.height(if (compact) 10.dp else 20.dp))
         Text("LockMyX", fontSize = 32.sp, fontWeight = FontWeight.Bold)
         Text("AES-256-GCM Vault", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(36.dp))
+        Spacer(Modifier.height(if (compact) 14.dp else 32.dp))
         Text(if (stage == 0) title else "Confirm PIN", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
         Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center, fontSize = 13.sp)
         Spacer(Modifier.height(18.dp))
-        PinDots(pin.length, maxOf(6, pin.length))
+        PinCount(pin.length)
         Spacer(Modifier.height(14.dp))
         Text(error ?: " ", color = MaterialTheme.colorScheme.error, fontSize = 14.sp)
         Spacer(Modifier.height(10.dp))
@@ -220,17 +231,20 @@ fun UnlockScreen(real: VaultStore, fake: VaultStore, prefs: Prefs,
         }
     }
 
+    val compact = LocalConfiguration.current.screenHeightDp < 640
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
-        .padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Spacer(Modifier.height(48.dp))
-        LockTile()
-        Spacer(Modifier.height(20.dp))
+        .verticalScroll(rememberScrollState())
+        .padding(horizontal = 24.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Spacer(Modifier.height(if (compact) 8.dp else 40.dp))
+        LockTile(if (compact) 56 else 84)
+        Spacer(Modifier.height(if (compact) 10.dp else 20.dp))
         Text("LockMyX", fontSize = 32.sp, fontWeight = FontWeight.Bold)
         Text("AES-256-GCM Vault", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.height(36.dp))
+        Spacer(Modifier.height(if (compact) 14.dp else 32.dp))
         Text("Enter PIN", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
         Spacer(Modifier.height(18.dp))
-        PinDots(pin.length, maxOf(real.pinLength(), pin.length))
+        PinCount(pin.length)
         Spacer(Modifier.height(14.dp))
         when {
             busy -> CircularProgressIndicator(color = Brand.Orange, modifier = Modifier.size(22.dp))
@@ -241,12 +255,8 @@ fun UnlockScreen(real: VaultStore, fake: VaultStore, prefs: Prefs,
         Spacer(Modifier.height(10.dp))
         PinPad(
             onDigit = { d ->
-                if (pin.length < 32 && lockoutLeft == 0L) {
-                    pin += d; error = null
-                    // auto-unlock when the typed length matches a known PIN length
-                    val lens = setOf(real.pinLength(), if (fake.isSetup) fake.pinLength() else -1)
-                    if (pin.length in lens) attempt(pin, countFailure = pin.length >= (lens.maxOrNull() ?: 0))
-                }
+                // No auto-unlock: digits only fill the PIN; ✓ must be pressed.
+                if (pin.length < 32 && lockoutLeft == 0L) { pin += d; error = null }
             },
             onBack = { pin = pin.dropLast(1) },
             onEnter = { attempt(pin, countFailure = true) },

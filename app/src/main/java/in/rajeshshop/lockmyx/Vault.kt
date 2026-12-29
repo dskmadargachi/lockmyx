@@ -134,7 +134,7 @@ class VaultStore(val ctx: Context, val name: String) {
         dir.mkdirs()
         val tmp = File(dir, "meta.tmp")
         tmp.writeBytes(Crypto.encryptBytes(mk, root.toString().toByteArray(Charsets.UTF_8)))
-        tmp.renameTo(metaFile)
+        if (!tmp.renameTo(metaFile)) { tmp.copyTo(metaFile, overwrite = true); tmp.delete() }
     }
 
     private fun loadMeta() {
@@ -176,52 +176,73 @@ class VaultStore(val ctx: Context, val name: String) {
 
     /** Import + encrypt a picked document. Documents are compressed first. */
     fun importUri(uri: Uri, albumId: String?): VaultItem? {
+        check(masterKey != null) { "Vault is locked" }
         val cr = ctx.contentResolver
+        // Keep read access if the picker offered it (SAF); harmless if not.
+        try {
+            cr.takePersistableUriPermission(uri,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Throwable) { }
         var displayName = "file"; var size = 0L
-        cr.query(uri, null, null, null, null)?.use { c ->
+        try { cr.query(uri, null, null, null, null)?.use { c ->
             if (c.moveToFirst()) {
                 val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val si = c.getColumnIndex(OpenableColumns.SIZE)
                 if (ni >= 0) displayName = c.getString(ni) ?: displayName
                 if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
             }
-        }
+        } } catch (t: Throwable) { AppLog.error("import", "query failed", t) }
         val mime = cr.getType(uri) ?: "application/octet-stream"
         val kind = kindOf(mime, displayName)
         val thumb = makeThumb(uri, kind)
         var duration = 0L
         if (kind == Kind.VIDEO || kind == Kind.AUDIO) {
+            val r = MediaMetadataRetriever()
             try {
-                val r = MediaMetadataRetriever(); r.setDataSource(ctx, uri)
+                r.setDataSource(ctx, uri)
                 duration = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0
-                r.release()
-            } catch (_: Exception) { }
+            } catch (t: Throwable) { AppLog.error("import", "duration probe failed", t) }
+            finally { try { r.release() } catch (_: Throwable) { } }
         }
-        val input = cr.openInputStream(uri) ?: return null
-        return importStream(input, displayName, mime, kind, albumId, thumb, duration)
-            .also { if (size > 0) { /* size recorded from stream below */ } }
+        val input = cr.openInputStream(uri)
+            ?: throw java.io.IOException("Could not open the picked file")
+        AppLog.log("import", "start kind=$kind mime=$mime size=$size")
+        val item = importStream(input, displayName, mime, kind, albumId, thumb, duration)
+        AppLog.log("import", "ok kind=$kind stored=${item.size}")
+        return item
     }
 
     fun importStream(input: java.io.InputStream, displayName: String, mime: String,
                      kind: Kind, albumId: String?, thumbJpeg: ByteArray?,
                      durationMs: Long = 0): VaultItem {
+        val mk = masterKey ?: throw IllegalStateException("Vault is locked")
         val id = UUID.randomUUID().toString()
         blobDir.mkdirs(); thumbDir.mkdirs()
         val blob = File(blobDir, id)
-        // compress documents only — media is already compressed
-        val fileKey = Crypto.encryptStream(input, blob, compress = kind == Kind.DOC || kind == Kind.NOTE)
-        var hasThumb = false
-        if (thumbJpeg != null) {
-            // thumbnail uses the same per-file key so one wrapped key covers both
-            encryptThumbWithKey(thumbJpeg, File(thumbDir, id), fileKey)
-            hasThumb = true
-        }
-        val wrapped = Crypto.b64(Crypto.encryptBytes(masterKey!!, fileKey))
-        Crypto.wipe(fileKey)
-        val item = VaultItem(id, displayName, mime, kind, albumId, blob.length(),
-            System.currentTimeMillis(), wrapped, hasThumb, durationMs)
-        items.add(0, item); saveMeta()
-        return item
+        val thumbFile = File(thumbDir, id)
+        var fileKey: ByteArray? = null
+        try {
+            // compress documents only — media is already compressed
+            fileKey = Crypto.encryptStream(input, blob,
+                compress = kind == Kind.DOC || kind == Kind.NOTE)
+            var hasThumb = false
+            if (thumbJpeg != null) {
+                // thumbnail uses the same per-file key so one wrapped key covers both
+                encryptThumbWithKey(thumbJpeg, thumbFile, fileKey)
+                hasThumb = true
+            }
+            val wrapped = Crypto.b64(Crypto.encryptBytes(mk, fileKey))
+            val item = VaultItem(id, displayName, mime, kind, albumId, blob.length(),
+                System.currentTimeMillis(), wrapped, hasThumb, durationMs)
+            synchronized(this) { items.add(0, item); saveMeta() }
+            return item
+        } catch (t: Throwable) {
+            // never leave a half-encrypted blob behind
+            try { blob.delete() } catch (_: Throwable) { }
+            try { thumbFile.delete() } catch (_: Throwable) { }
+            AppLog.error("import", "importStream failed kind=$kind", t)
+            throw t
+        } finally { Crypto.wipe(fileKey) }
     }
 
     private fun encryptThumbWithKey(jpeg: ByteArray, out: File, key: ByteArray) {
@@ -236,19 +257,27 @@ class VaultStore(val ctx: Context, val name: String) {
 
     private fun makeThumb(uri: Uri, kind: Kind): ByteArray? = try {
         val bmp: Bitmap? = when (kind) {
-            Kind.PHOTO -> ctx.contentResolver.openInputStream(uri)?.use { input ->
+            Kind.PHOTO -> {
+                // Two streaming passes (bounds, then sampled decode). The old
+                // code read the WHOLE photo into memory with readBytes() —
+                // a large camera photo OOM-crashed the app on import.
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                val bytes = input.readBytes()
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                ctx.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, bounds)
+                }
                 var sample = 1
                 while (bounds.outWidth / sample > 480 || bounds.outHeight / sample > 480) sample *= 2
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
-                    BitmapFactory.Options().apply { inSampleSize = sample })
+                ctx.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null,
+                        BitmapFactory.Options().apply { inSampleSize = sample })
+                }
             }
             Kind.VIDEO -> {
-                val r = MediaMetadataRetriever(); r.setDataSource(ctx, uri)
-                val b = r.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                r.release(); b
+                val r = MediaMetadataRetriever()
+                try {
+                    r.setDataSource(ctx, uri)
+                    r.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } finally { try { r.release() } catch (_: Throwable) { } }
             }
             else -> null
         }
@@ -257,7 +286,7 @@ class VaultStore(val ctx: Context, val name: String) {
                 it, 480, (it.height * 480f / it.width).toInt().coerceAtLeast(1), true) else it
             ByteArrayOutputStream().also { o -> scaled.compress(Bitmap.CompressFormat.JPEG, 80, o) }.toByteArray()
         }
-    } catch (_: Exception) { null }
+    } catch (t: Throwable) { AppLog.error("import", "thumbnail failed", t); null }
 
     fun thumbBytes(item: VaultItem): ByteArray? = try {
         if (!item.hasThumb) null

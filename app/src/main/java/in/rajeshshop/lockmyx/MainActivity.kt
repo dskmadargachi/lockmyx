@@ -22,7 +22,18 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.File
 import kotlin.math.sqrt
 
-class LockMyXApp : Application()
+class LockMyXApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        AppLog.init(this)
+        AppLog.log("app", "LockMyX v1.1 started")
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+            AppLog.error("crash", "Uncaught on ${thread.name}", e)
+            prev?.uncaughtException(thread, e)
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -83,6 +94,10 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
             when (event) {
                 Lifecycle.Event.ON_STOP -> backgroundedAt = System.currentTimeMillis()
                 Lifecycle.Event.ON_START -> {
+                    // Returning from the system file picker is not "leaving the
+                    // app" — auto-locking here killed import (vault locked and
+                    // the import coroutine was cancelled with the Home screen).
+                    if (PickerGuard.active) { PickerGuard.end(); backgroundedAt = 0; return@LifecycleEventObserver }
                     if (route is Route.Home && backgroundedAt > 0 &&
                         System.currentTimeMillis() - backgroundedAt >=
                         prefs.autoLockSec * 1000L) lockNow()
