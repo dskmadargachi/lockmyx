@@ -227,7 +227,7 @@ fun PrivateCameraScreen(store: VaultStore, refresh: () -> Unit) {
 
 @Composable
 fun SettingsRow(icon: ImageVector, title: String, subtitle: String,
-                onClick: () -> Unit, trailing: @Composable (() -> Unit)? = null) {
+                trailing: @Composable (() -> Unit)? = null, onClick: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(20.dp),
         shadowElevation = 1.dp,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp)

@@ -53,6 +53,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+    // androidx.lifecycle.compose.LocalLifecycleOwner lives in this artifact
+    // since lifecycle 2.8; runtime-ktx alone does not bring it in.
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.4")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.ui:ui")
@@ -67,6 +70,15 @@ dependencies {
     implementation("androidx.camera:camera-video:$camerax")
     implementation("com.github.bumptech.glide:glide:4.16.0")
     implementation("com.github.chrisbanes:PhotoView:2.3.0")
-    // Inbuilt mpv engine (libmpv + FFmpeg) for video & audio inside the vault
-    implementation("dev.jdtech.mpv:libmpv:1.1.0")
+    // Inbuilt mpv engine (libmpv + FFmpeg) for video & audio inside the vault.
+    // Pinned to 0.5.1, the newest release with the static Java MPVLib API
+    // used in Player.kt, built with AGP 8.11. Do NOT bump to 1.0.0/1.1.0
+    // without upgrading this project's toolchain first: those are built
+    // with AGP 9.x against compileSdk 36/37, and AGP 9 stamps
+    // minCompileSdk = the library's compileSdk into the AAR metadata, so
+    // checkReleaseAarMetadata rejects them on this project's compileSdk 34 /
+    // AGP 8.5.2 (their Kotlin metadata is also newer than Kotlin 2.0.20
+    // can read). If 0.5.1 ever fails AAR-metadata checks on AGP 8.5.2,
+    // 0.2.0 is a drop-in fallback (same static API, built compileSdk 34).
+    implementation("dev.jdtech.mpv:libmpv:0.5.1")
 }

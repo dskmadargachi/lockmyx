@@ -1,5 +1,6 @@
 package `in`.rajeshshop.lockmyx
 
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.background
@@ -24,7 +25,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import dev.jdtech.mpv.MPVLib
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -32,50 +32,66 @@ import java.io.File
  * Inbuilt mpv player (libmpv + FFmpeg) for video AND audio inside the vault.
  * The file is decrypted to a private cache temp file, played, then shredded.
  * No separate audio player — audio uses this same screen with a music tile.
+ *
+ * libmpv 0.5.1 API note: MPVLib is a static Java wrapper (create/init/
+ * command/getProperty... are static, format constants are MPVLib.MPV_FORMAT_*,
+ * and EventObserver has six abstract methods, all implemented below).
+ * The instance-style API (MPVLib.create() returning a player, MpvFormat)
+ * only exists in libmpv 1.0.0+, which needs a newer AGP/Kotlin/compileSdk
+ * than this project uses — see app/build.gradle.kts.
  */
 @Composable
 fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     var tempFile by remember { mutableStateOf<File?>(null) }
-    var mpv by remember { mutableStateOf<MPVLib?>(null) }
+    var mpvReady by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var position by remember { mutableStateOf(0.0) }
     var duration by remember { mutableStateOf(0.0) }
     var speed by remember { mutableStateOf(1.0) }
     var rotated by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var surface by remember { mutableStateOf<Surface?>(null) }
     var surfaceReady by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     val isAudio = item.kind == Kind.AUDIO
+
+    val observer = remember {
+        object : MPVLib.EventObserver {
+            override fun eventProperty(property: String) { }
+            override fun eventProperty(property: String, value: Long) { }
+            override fun eventProperty(property: String, value: Double) {
+                when (property) {
+                    "time-pos" -> position = value
+                    "duration" -> duration = value
+                }
+            }
+            override fun eventProperty(property: String, value: Boolean) {
+                if (property == "pause") playing = !value
+            }
+            override fun eventProperty(property: String, value: String) { }
+            override fun event(eventId: Int) { }
+        }
+    }
 
     LaunchedEffect(item.id) {
         try {
             val f = withContext(Dispatchers.IO) { store.decryptToTemp(item) }
             tempFile = f
-            val player = MPVLib.create(ctx) ?: throw IllegalStateException("mpv init failed")
-            player.setOptionString("vo", if (isAudio) "null" else "gpu")
-            player.setOptionString("hwdec", "mediacodec-copy")
-            player.setOptionString("ao", "audiotrack")
-            player.setOptionString("force-window", "no")
-            player.init()
-            player.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            player.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            player.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
-            player.addObserver(object : MPVLib.EventObserver {
-                override fun eventProperty(name: String, value: Double) {
-                    when (name) {
-                        "time-pos" -> position = value
-                        "duration" -> duration = value
-                    }
-                }
-                override fun eventProperty(name: String, value: Boolean) {
-                    if (name == "pause") playing = !value
-                }
-            })
-            mpv = player
+            MPVLib.create(ctx)
+            MPVLib.setOptionString("vo", if (isAudio) "null" else "gpu")
+            MPVLib.setOptionString("gpu-context", "android")
+            MPVLib.setOptionString("hwdec", "mediacodec-copy")
+            MPVLib.setOptionString("ao", "audiotrack")
+            MPVLib.setOptionString("force-window", "no")
+            MPVLib.init()
+            MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
+            MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
+            MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
+            MPVLib.addObserver(observer)
+            mpvReady = true
             if (isAudio) {
-                player.command(arrayOf("loadfile", f.absolutePath)); loaded = true
+                MPVLib.command(arrayOf("loadfile", f.absolutePath)); loaded = true
             }
             playing = true
         } catch (e: Exception) {
@@ -83,29 +99,37 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
         }
     }
 
-    LaunchedEffect(mpv, tempFile, surfaceReady) {
-        val p = mpv; val f = tempFile
-        if (p != null && f != null && surfaceReady && !loaded) {
-            p.command(arrayOf("loadfile", f.absolutePath)); loaded = true
+    // Attach as soon as both mpv and the Surface exist (either may come first:
+    // decrypting the file takes time, so surfaceCreated can fire before init).
+    LaunchedEffect(mpvReady, surface) {
+        val s = surface
+        if (mpvReady && s != null) MPVLib.attachSurface(s)
+    }
+
+    LaunchedEffect(mpvReady, tempFile, surfaceReady) {
+        val f = tempFile
+        if (mpvReady && f != null && surfaceReady && !loaded) {
+            MPVLib.command(arrayOf("loadfile", f.absolutePath)); loaded = true
         }
     }
 
     DisposableEffect(item.id) {
         onDispose {
-            try { mpv?.command(arrayOf("stop")) } catch (_: Exception) { }
-            try { mpv?.destroy() } catch (_: Exception) { }
+            try { MPVLib.removeObserver(observer) } catch (_: Exception) { }
+            try { MPVLib.command(arrayOf("stop")) } catch (_: Exception) { }
+            try { MPVLib.destroy() } catch (_: Exception) { }
             tempFile?.let { Crypto.shred(it) }
         }
     }
 
     // keep position fresh even if property events are sparse
-    LaunchedEffect(mpv) {
+    LaunchedEffect(mpvReady) {
         while (true) {
             delay(500)
-            mpv?.let {
-                it.getPropertyDouble("time-pos")?.let { p -> position = p }
-                it.getPropertyDouble("duration")?.let { d -> if (d > 0) duration = d }
-                it.getPropertyBoolean("pause")?.let { p -> playing = !p }
+            if (mpvReady) {
+                MPVLib.getPropertyDouble("time-pos")?.let { position = it }
+                MPVLib.getPropertyDouble("duration")?.let { if (it > 0) duration = it }
+                MPVLib.getPropertyBoolean("pause")?.let { playing = !it }
             }
         }
     }
@@ -136,15 +160,17 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                     SurfaceView(c).also { sv ->
                         sv.holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(h: SurfaceHolder) {
-                                mpv?.attachSurface(h.surface)
+                                surface = h.surface
                                 surfaceReady = true
                             }
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
-                                mpv?.setPropertyString("android-surface-size", "${w}x$ht")
+                                if (mpvReady) MPVLib.setPropertyString(
+                                    "android-surface-size", "${w}x$ht")
                             }
                             override fun surfaceDestroyed(h: SurfaceHolder) {
                                 surfaceReady = false
-                                mpv?.detachSurface()
+                                surface = null
+                                if (mpvReady) MPVLib.detachSurface()
                             }
                         })
                     }
@@ -152,7 +178,7 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                 if (!playing) {
                     Box(Modifier.size(84.dp).clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.45f))
-                        .clickable { mpv?.setPropertyBoolean("pause", false) },
+                        .clickable { if (mpvReady) MPVLib.setPropertyBoolean("pause", false) },
                         contentAlignment = Alignment.Center) {
                         Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White,
                             modifier = Modifier.size(48.dp))
@@ -168,7 +194,7 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                 onValueChange = { v ->
                     if (duration > 0) {
                         position = v * duration
-                        mpv?.command(arrayOf("seek", (v * duration).toString(), "absolute"))
+                        if (mpvReady) MPVLib.command(arrayOf("seek", (v * duration).toString(), "absolute"))
                     }
                 },
                 colors = SliderDefaults.colors(thumbColor = Color.White,
@@ -181,11 +207,11 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically) {
                 PlayerRoundBtn(Icons.Filled.Replay10) {
-                    mpv?.command(arrayOf("seek", "-10", "relative"))
+                    if (mpvReady) MPVLib.command(arrayOf("seek", "-10", "relative"))
                 }
                 Spacer(Modifier.width(24.dp))
                 Box(Modifier.size(72.dp).clip(CircleShape).background(Brand.Orange)
-                    .clickable { mpv?.setPropertyBoolean("pause", playing) },
+                    .clickable { if (mpvReady) MPVLib.setPropertyBoolean("pause", playing) },
                     contentAlignment = Alignment.Center) {
                     Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                         if (playing) "Pause" else "Play", tint = Color.White,
@@ -193,27 +219,27 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                 }
                 Spacer(Modifier.width(24.dp))
                 PlayerRoundBtn(Icons.Filled.Forward10) {
-                    mpv?.command(arrayOf("seek", "10", "relative"))
+                    if (mpvReady) MPVLib.command(arrayOf("seek", "10", "relative"))
                 }
             }
             Spacer(Modifier.height(14.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 PlayerChip("Speed ${speed}x", Modifier.weight(1f)) {
                     speed = when (speed) { 1.0 -> 1.25; 1.25 -> 1.5; 1.5 -> 2.0; 2.0 -> 0.5; else -> 1.0 }
-                    mpv?.setPropertyDouble("speed", speed)
+                    if (mpvReady) MPVLib.setPropertyDouble("speed", speed)
                 }
                 PlayerChip("Subtitles", Modifier.weight(1f)) {
-                    mpv?.command(arrayOf("cycle", "sub"))
+                    if (mpvReady) MPVLib.command(arrayOf("cycle", "sub"))
                 }
             }
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 PlayerChip("Audio", Modifier.weight(1f)) {
-                    mpv?.command(arrayOf("cycle", "audio"))
+                    if (mpvReady) MPVLib.command(arrayOf("cycle", "audio"))
                 }
                 PlayerChip("Rotate", Modifier.weight(1f)) {
                     rotated = !rotated
-                    mpv?.setPropertyInt("video-rotate", if (rotated) 90 else 0)
+                    if (mpvReady) MPVLib.setPropertyInt("video-rotate", if (rotated) 90 else 0)
                 }
             }
             Spacer(Modifier.height(8.dp))
