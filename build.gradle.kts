@@ -4,6 +4,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
 }
 
+println("::add-matcher::problem-matcher.json")
 // Surface the real failure as a GitHub annotation (logs need auth to read).
 gradle.buildFinished {
     val f = failure
