@@ -52,7 +52,7 @@ class Prefs(ctx: Context) {
 }
 
 /**
- * One vault (real or fake/decoy). Since v1.3 ALL data lives in the ONE
+ * One vault (real or fake/decoy). Since v1.4 ALL data lives in the ONE automatic hidden .LockMyX
  * user-chosen external folder (see VaultFolder): wrapped master-key record
  * in lockmyx.json, encrypted meta, flat b_/t_ (fake: fb_/ft_) blobs/thumbs
  * via SAF streams — uninstall/reinstall keeps the vault, choose the same
@@ -69,7 +69,7 @@ class VaultStore(val ctx: Context, val name: String) {
     private val thumbPrefix = if (name == "fake") "ft_" else "t_"
     fun blobName(id: String) = "$blobPrefix$id.enc"
     fun thumbName(id: String) = "$thumbPrefix$id.enc"
-    private val useFolder get() = VaultFolder.treeUri(ctx) != null &&
+    private val useFolder get() = VaultFolder.activeDir(ctx) != null &&
         VaultFolder.manifest(ctx) != null
 
     var masterKey: ByteArray? = null; private set
@@ -94,7 +94,7 @@ class VaultStore(val ctx: Context, val name: String) {
         val wrapped = Crypto.encryptBytes(kek, masterKey!!)
         Crypto.wipe(kek)
         // Live copy: folder manifest. Mirror: internal prefs (kept backup).
-        if (VaultFolder.treeUri(ctx) != null)
+        if (VaultFolder.activeDir(ctx) != null)
             VaultFolder.saveRecord(ctx, name, Crypto.b64(salt), Crypto.b64(wrapped),
                 Crypto.PBKDF2_ITERATIONS, pin.length)
         sp.edit()
@@ -515,7 +515,7 @@ object Intruders {
     private fun saveNow(ctx: Context, jpeg: ByteArray) {
         val ts = System.currentTimeMillis()
         val encrypted = IntruderKeys.encrypt(ctx, jpeg)
-        if (encrypted != null && VaultFolder.treeUri(ctx) != null) {
+        if (encrypted != null && VaultFolder.activeDir(ctx) != null) {
             VaultFolder.openOutput(ctx, "intr_$ts.enc").use { it.write(encrypted); it.flush() }
         } else {
             // no folder public key yet (before first real unlock): keystore fallback

@@ -1,6 +1,7 @@
 package `in`.rajeshshop.lockmyx
 
-import android.net.Uri
+import android.Manifest
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -20,17 +21,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * First-launch / reinstall / permission-lost gate (v1.3): the vault lives in
- * ONE folder the user chooses, like LockMyPix. Bengali + English, simple.
- *  - old internal vault + empty folder  -> migrate (copy + verify, keep backup)
- *  - folder already has a vault         -> adopt it, PIN unlock next
- *  - empty folder, no old vault         -> mark it, create PIN next
- *  - damaged LockMyX file in folder     -> refuse, never overwrite
+ * v1.4 gate — NO folder picker. The vault automatically lives in the hidden
+ * ".LockMyX" folder in phone storage. This screen only asks for all-files
+ * access (Bengali first), auto-migrates old vaults, and auto-detects an
+ * existing .LockMyX on reinstall so the old PIN opens it.
  */
 @Composable
 fun FolderGateScreen(onReady: () -> Unit) {
@@ -39,81 +41,61 @@ fun FolderGateScreen(onReady: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var info by remember { mutableStateOf<String?>(null) }
-    val legacy = remember { VaultFolder.legacyExists(ctx) }
-    val state = remember { VaultFolder.currentState(ctx) }
-    val canResume = legacy && VaultFolder.treeUri(ctx) != null &&
-        (state == VaultFolder.FolderState.EMPTY ||
-         state == VaultFolder.FolderState.SKELETON)
+    var tick by remember { mutableStateOf(0) }
+    var attemptedTick by remember { mutableStateOf(-1) }
+    val hasAccess = remember(tick) { VaultFolder.hasAllFilesAccess(ctx) }
+    val rootInaccessible = remember(tick) { VaultFolder.rootVaultInaccessible(ctx) }
 
-    fun handlePicked(uri: Uri) {
-        busy = true; error = null; info = null; progress = null
+    fun prepare(allowFallback: Boolean) {
+        if (busy) return
+        busy = true; error = null; progress = null
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                try {
-                    VaultFolder.takePermission(ctx, uri)
-                } catch (t: Throwable) {
-                    AppLog.error("folder", "take permission failed", t)
-                    return@withContext "permission"
-                }
-                when (VaultFolder.inspect(ctx, uri)) {
-                    VaultFolder.FolderState.EXISTING_VAULT -> {
-                        VaultFolder.adopt(ctx, uri, VaultFolder.rootFor(ctx, uri)?.name)
-                        VaultFolder.manifest(ctx, forceReload = true)
-                        VaultFolder.applySettings(ctx)
-                        AppLog.log("folder", "existing vault folder adopted")
-                        "existing"
-                    }
-                    VaultFolder.FolderState.CORRUPT -> "corrupt"
-                    VaultFolder.FolderState.PERMISSION_LOST -> "permission"
-                    VaultFolder.FolderState.EMPTY,
-                    VaultFolder.FolderState.SKELETON,
-                    VaultFolder.FolderState.NO_FOLDER -> {
-                        if (legacy) {
-                            val r = VaultFolder.migrateInternalTo(ctx, uri) { done, total ->
-                                scope.launch(Dispatchers.Main) { progress = done to total }
-                            }
-                            if (r.ok) "migrated:${r.files}" else "error:${r.message}"
-                        } else {
-                            VaultFolder.adopt(ctx, uri, VaultFolder.rootFor(ctx, uri)?.name)
-                            // mark the folder as ours right away
-                            VaultFolder.updateManifest(ctx) {
-                                it.put("settings", VaultFolder.settingsJson(Prefs(ctx)))
-                            }
-                            "fresh"
-                        }
-                    }
+            val r = withContext(Dispatchers.IO) {
+                VaultFolder.prepareAutomatic(ctx, allowFallback) { done, total ->
+                    scope.launch(Dispatchers.Main) { progress = done to total }
                 }
             }
             busy = false; progress = null
             when {
-                result == "existing" -> {
-                    toast(ctx, "Vault folder found. Enter your PIN.")
+                r.ok && r.message == "existing" -> {
+                    toast(ctx, "আগের vault পাওয়া গেছে। PIN দিন। · Vault found. Enter your PIN.")
                     onReady()
                 }
-                result.startsWith("migrated:") -> {
-                    toast(ctx, "Vault moved to folder. Enter your PIN.")
+                r.ok && r.message == "migrated" -> {
+                    toast(ctx, "Vault .LockMyX folder-এ চলে গেছে। PIN দিন।")
                     onReady()
                 }
-                result == "fresh" -> onReady()
-                result == "corrupt" -> error =
-                    "এই ফোল্ডারে LockMyX-এর ফাইল নষ্ট আছে। অন্য ফোল্ডার বেছে নিন।\n" +
-                    "This folder has a damaged LockMyX file. Choose another folder. " +
-                    "Nothing was overwritten."
-                result == "permission" -> error =
-                    "ফোল্ডারের অনুমতি পাওয়া যায়নি। আবার ফোল্ডার বেছে \"Use this folder / Allow\" চাপুন।\n" +
-                    "Folder permission was not given. Choose the folder again and tap " +
-                    "\"Use this folder / Allow\"."
-                result.startsWith("error:") -> error = result.removePrefix("error:")
-                else -> error = result
+                r.ok -> onReady()
+                r.message == "permission" -> error =
+                    "সব ফাইলের অনুমতি লাগবে, নাহলে .LockMyX folder তৈরি/পড়া যাবে না।\n" +
+                    "All-files access is needed to create/read the .LockMyX folder."
+                else -> error = r.message
             }
         }
     }
 
-    val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()) { uri ->
-        PickerGuard.end()
-        if (uri != null) handlePicked(uri)
+    // Returning from the system permission screen re-checks automatically.
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) tick++
+        }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+    LaunchedEffect(tick) {
+        if (VaultFolder.hasAllFilesAccess(ctx) && attemptedTick != tick) {
+            attemptedTick = tick
+            prepare(allowFallback = false)
+        }
+    }
+
+    val legacyPerm = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()) { granted ->
+        PickerGuard.end(); tick++
+        if (!granted) error =
+            "Storage অনুমতি লাগবে .LockMyX folder-এর জন্য।\n" +
+            "Storage permission is needed for the .LockMyX folder."
     }
 
     Column(
@@ -127,13 +109,7 @@ fun FolderGateScreen(onReady: () -> Unit) {
         Spacer(Modifier.height(16.dp))
         Text("LockMyX", fontSize = 30.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(20.dp))
-        Text(
-            when {
-                state == VaultFolder.FolderState.PERMISSION_LOST ->
-                    "আবার আপনার LockMyX ফোল্ডারটি বেছে নিন\nChoose your LockMyX folder again"
-                legacy -> "আপনার ভল্ট ফোল্ডারে নিন\nMove your vault to a folder"
-                else -> "ভল্টের ফোল্ডার বেছে নিন\nChoose your vault folder"
-            },
+        Text("ভল্টের hidden folder: .LockMyX",
             fontWeight = FontWeight.Bold, fontSize = 19.sp,
             color = MaterialTheme.colorScheme.onSurface)
         Spacer(Modifier.height(12.dp))
@@ -143,31 +119,34 @@ fun FolderGateScreen(onReady: () -> Unit) {
             Column(Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "সব এনক্রিপ্টেড ফাইল + চাবির ফাইল একটাই ফোল্ডারে থাকবে। " +
-                    "অ্যাপ ডিলিট করে আবার ইনস্টল করলেও ডেটা ওই ফোল্ডারেই থাকবে — " +
-                    "শুধু একই ফোল্ডার বেছে PIN দিলেই খুলবে।",
+                    "Folder বেছে নিতে হবে না। App নিজে ফোনের storage-এ " +
+                    "\".LockMyX\" নামে hidden folder তৈরি করবে। সব encrypted " +
+                    "ফাইল আর password-এর চাবির ফাইল ওই folder-এর ভিতরেই থাকবে।",
                     fontSize = 15.sp, lineHeight = 22.sp)
                 Text(
-                    "All encrypted files + the key file stay in ONE folder. " +
-                    "Even if you delete and reinstall the app, your data stays " +
-                    "in that folder — choose the same folder and enter your PIN.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    "App delete করে আবার install করলেও data ওই .LockMyX " +
+                    "folder-এই থাকবে। App নিজে folder খুঁজে নেবে, শুধু আগের " +
+                    "PIN দিলেই vault খুলবে।",
+                    fontSize = 15.sp, lineHeight = 22.sp)
+                Text(
+                    "এজন্য \"সব ফাইলের অনুমতি\" (all-files access) লাগবে। " +
+                    "পরের screen-এ LockMyX-এর পাশের switch ON করে back আসুন।",
+                    fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp, lineHeight = 20.sp)
                 Text(
-                    "১) নিচের বাটন চাপুন  ২) \"LockMyX\" নামে নতুন ফোল্ডার বানান " +
-                    "বা আগের LockMyX ফোল্ডার বেছে নিন  ৩) \"Use this folder / Allow\" চাপুন",
-                    fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+                    "No folder picking. LockMyX automatically creates the " +
+                    "hidden .LockMyX folder; reinstalling finds it again " +
+                    "and your old PIN opens the vault.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp, lineHeight = 19.sp)
+                if (rootInaccessible) Text(
+                    "আগের .LockMyX folder পাওয়া গেছে, কিন্তু অনুমতি ছাড়া " +
+                    "পড়া যাচ্ছে না। অনুমতি দিলেই আগের PIN-এ খুলবে।",
+                    color = Brand.Orange, fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp, lineHeight = 20.sp)
                 Text(
-                    "1) Tap the button  2) Create a new folder named \"LockMyX\" " +
-                    "or choose your old LockMyX folder  3) Tap \"Use this folder / Allow\"",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-                if (legacy) Text(
-                    "আপনার পুরনো ভল্ট কপি করে যাচাই (verify) করে ফোল্ডারে নেওয়া হবে। " +
-                    "পুরনো কপি অ্যাপের ভিতরেও ব্যাকআপ হিসেবে থাকবে, কিছু মুছবে না।",
-                    color = Brand.Orange, fontSize = 14.sp, lineHeight = 20.sp,
-                    fontWeight = FontWeight.SemiBold)
-                Text(
-                    "সাবধান: ওই ফোল্ডার ডিলিট করবেন না, আর PIN ভুলে গেলে ডেটা ফেরত পাওয়া যাবে না।",
+                    "সাবধান: .LockMyX folder delete করবেন না, আর PIN ভুলে " +
+                    "গেলে data ফেরত পাওয়া যাবে না।",
                     color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
             }
         }
@@ -178,29 +157,48 @@ fun FolderGateScreen(onReady: () -> Unit) {
             val p = progress
             Text(
                 if (p != null) "কপি ও যাচাই হচ্ছে… ${p.first}/${p.second} ফাইল\nCopying and verifying…"
-                else "অপেক্ষা করুন… Please wait…",
+                else ".LockMyX তৈরি হচ্ছে… Please wait…",
                 fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(16.dp))
         }
-        if (canResume && !busy) {
-            OutlinedButton(onClick = {
-                VaultFolder.treeUri(ctx)?.let { handlePicked(it) }
-            }, modifier = Modifier.fillMaxWidth().height(54.dp),
-                shape = RoundedCornerShape(16.dp)) {
-                Text("আগের ফোল্ডারেই আবার চেষ্টা করুন · Resume migration",
-                    color = Brand.Orange, fontWeight = FontWeight.SemiBold)
+        Button(onClick = {
+            if (hasAccess) prepare(allowFallback = false)
+            else if (Build.VERSION.SDK_INT >= 30) {
+                PickerGuard.begin()
+                try { ctx.startActivity(VaultFolder.permissionIntent(ctx)) }
+                catch (t: Throwable) {
+                    PickerGuard.end()
+                    error = "Permission screen খুলল না: ${t.message}"
+                }
+            } else {
+                PickerGuard.begin()
+                legacyPerm.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             }
-            Spacer(Modifier.height(12.dp))
-        }
-        Button(onClick = { PickerGuard.begin(); picker.launch(null) },
-            enabled = !busy,
+        }, enabled = !busy,
             colors = ButtonDefaults.buttonColors(containerColor = Brand.Orange),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth().height(58.dp)) {
             Icon(Icons.Filled.Folder, null, tint = Color.White)
             Spacer(Modifier.width(10.dp))
-            Text("ফোল্ডার বেছে নিন · Choose folder",
+            Text(if (hasAccess) ".LockMyX তৈরি করুন · Continue"
+                 else "সব ফাইলের অনুমতি দিন · Allow all files",
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        }
+        if (!hasAccess && !rootInaccessible) {
+            Spacer(Modifier.height(12.dp))
+            OutlinedButton(onClick = { prepare(allowFallback = true) },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(54.dp),
+                shape = RoundedCornerShape(16.dp)) {
+                Text("অনুমতি ছাড়া চালান · Continue without",
+                    color = Brand.Orange, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "সাবধান: অনুমতি ছাড়া vault app-এর নিজের folder-এ থাকবে, " +
+                "app delete করলে data-ও delete হয়ে যাবে।",
+                color = MaterialTheme.colorScheme.error, fontSize = 13.sp,
+                lineHeight = 19.sp)
         }
         if (error != null) {
             Spacer(Modifier.height(16.dp))
@@ -210,12 +208,8 @@ fun FolderGateScreen(onReady: () -> Unit) {
                     .background(MaterialTheme.colorScheme.errorContainer)
                     .padding(14.dp))
         }
-        if (info != null) {
-            Spacer(Modifier.height(16.dp))
-            Text(info!!, fontSize = 14.sp)
-        }
         Spacer(Modifier.height(20.dp))
-        Text("LockMyX v1.3 · by rajeshshop.in",
+        Text("LockMyX v1.4 · by rajeshshop.in",
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
     }
 }

@@ -29,7 +29,7 @@ class LockMyXApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppLog.init(this)
-        AppLog.log("app", "LockMyX v1.3 started")
+        AppLog.log("app", "LockMyX v1.4 started")
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, e ->
             AppLog.error("crash", "Uncaught on ${thread.name}", e)
@@ -70,17 +70,16 @@ private sealed interface Route {
     data class Home(val store: VaultStore) : Route
 }
 
-/** Folder first (v1.3): no folder / permission lost / damaged manifest /
- *  interrupted migration -> folder gate. Existing vault -> PIN unlock.
- *  Marked empty folder -> create PIN. */
+/** .LockMyX first (v1.4): existing hidden vault auto-detected -> PIN
+ *  unlock. No permission / migration pending / damaged manifest -> gate.
+ *  Empty skeleton -> create PIN. */
 private fun startRoute(ctx: android.content.Context, real: VaultStore): Route =
     when (VaultFolder.currentState(ctx)) {
         VaultFolder.FolderState.EXISTING_VAULT -> Route.Unlock
         VaultFolder.FolderState.SKELETON ->
             if (VaultFolder.legacyExists(ctx) && !VaultFolder.migratedFromInternal(ctx))
                 Route.Folder else Route.Setup
-        VaultFolder.FolderState.EMPTY ->
-            if (VaultFolder.legacyExists(ctx)) Route.Folder else Route.Folder
+        VaultFolder.FolderState.EMPTY -> Route.Folder
         else -> Route.Folder
     }.also { if (it == Route.Unlock || it == Route.Setup) VaultFolder.applySettings(ctx) }
 
@@ -166,7 +165,7 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
                     route = Route.Home(real); refresh()
                 } catch (t: Throwable) {
                     AppLog.error("vault", "setup failed", t)
-                    toast(ctx, "Could not create vault in folder: ${t.message}")
+                    toast(ctx, "Could not create vault in .LockMyX: ${t.message}")
                 }
             })
         is Route.Unlock -> UnlockScreen(real, fake, prefs) { store ->

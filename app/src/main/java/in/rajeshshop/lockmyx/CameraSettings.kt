@@ -263,29 +263,6 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
     var logOpen by remember { mutableStateOf(false) }
     var fakeMenu by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
-    var folderBusy by remember { mutableStateOf<String?>(null) }
-    val changeFolderLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()) { uri ->
-        PickerGuard.end()
-        if (uri != null) {
-            folderBusy = "Copying vault to new folder and verifying…"
-            scope.launch {
-                val r = withContext(Dispatchers.IO) {
-                    try { VaultFolder.takePermission(ctx, uri) } catch (_: Throwable) { }
-                    VaultFolder.copyFolderTo(ctx, uri) { done, total ->
-                        scope.launch(Dispatchers.Main) {
-                            folderBusy = "Copying and verifying… $done/$total files"
-                        }
-                    }
-                }
-                folderBusy = null; tick++
-                toast(ctx, if (r.ok)
-                    "Vault folder changed. Old folder kept as backup."
-                    else r.message)
-            }
-        }
-    }
-
     val backupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         PickerGuard.end()
@@ -325,10 +302,15 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
                 if (fake.isSetup) fakeMenu = true else onFakeSetup()
             } }
         }
-        item { SettingsRow(Icons.Filled.Folder, "Vault folder · ফোল্ডার",
-            (VaultFolder.folderName(ctx) ?: "Not chosen") +
-            " — data stays here even if app is deleted. Tap to change folder.") {
-            PickerGuard.begin(); changeFolderLauncher.launch(null)
+        item { SettingsRow(Icons.Filled.Folder, "Vault folder · .LockMyX",
+            VaultFolder.folderName(ctx) +
+            " — automatic hidden folder. Data stays here even if the app " +
+            "is deleted; reinstall finds it and your PIN opens it.") {
+            if (!VaultFolder.hasAllFilesAccess(ctx)) {
+                PickerGuard.begin()
+                try { ctx.startActivity(VaultFolder.permissionIntent(ctx)) }
+                catch (_: Throwable) { PickerGuard.end() }
+            } else toast(ctx, "Vault folder: .LockMyX (automatic)")
         } }
         item { SettingsRow(Icons.Filled.PhotoCamera, "Intruder selfie",
             if (prefs.intruderOn) "On — photo after 3 wrong PINs" else "Off") {
@@ -369,19 +351,12 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
             onLockNow()
         } }
         item {
-            Text("LockMyX v1.3 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player\nVault folder survives uninstall",
+            Text("LockMyX v1.4 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player\nHidden .LockMyX folder survives uninstall",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                 modifier = Modifier.padding(20.dp))
         }
     }
 
-    if (folderBusy != null) AlertDialog(onDismissRequest = { },
-        title = { Text("Vault folder") },
-        text = { Row(verticalAlignment = Alignment.CenterVertically) {
-            CircularProgressIndicator(color = Brand.Orange, modifier = Modifier.size(24.dp))
-            Spacer(Modifier.width(14.dp)); Text(folderBusy!!)
-        } },
-        confirmButton = {})
     if (autoLockDialog) AlertDialog(onDismissRequest = { autoLockDialog = false },
         title = { Text("Auto-lock") },
         text = { Column {

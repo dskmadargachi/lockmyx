@@ -1,14 +1,23 @@
 package `in`.rajeshshop.lockmyx
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
@@ -20,211 +29,155 @@ import javax.crypto.spec.OAEPParameterSpec
 import javax.crypto.spec.PSource
 
 /**
- * v1.3 external vault folder (like LockMyPix): ALL vault data lives in ONE
- * user-chosen folder (SAF OpenDocumentTree, persistable permission), so
- * uninstalling/reinstalling the app does not lose the vault. Reinstall ->
- * choose the same folder -> PIN unlock.
+ * v1.4 automatic hidden vault folder (Rajesh's correction, like LockMyPix):
+ * NO folder picker. All encrypted data + the wrapped key/password record
+ * live in ONE hidden folder ".LockMyX" in the phone storage root, created
+ * automatically. Uninstall/reinstall: grant all-files access once, the app
+ * auto-detects .LockMyX and asks the old PIN.
  *
- * Flat layout inside the chosen folder (no subfolders: some SAF providers
- * fail createDirectory, and flat names cannot collide):
- *   lockmyx.json      manifest/key file: wrapped master-key records (real +
- *                     fake), settings, intruder public key. Useless without PIN.
- *   lockmyx.json.bak  previous manifest (crash safety)
- *   vault-meta.enc    encrypted metadata (items/albums/wrapped file keys)
- *   fake-meta.enc     decoy vault metadata
- *   b_<uuid>.enc      encrypted blob          t_<uuid>.enc   encrypted thumb
- *   fb_<uuid>.enc     fake blob               ft_<uuid>.enc  fake thumb
- *   intr_<ts>.enc     intruder selfie (hybrid-encrypted, see IntruderKeys)
- * Every name ends in .enc/.json so SAF providers never append an extension.
+ * Flat layout: lockmyx.json (manifest/key file, useless without PIN),
+ * lockmyx.json.bak, vault-meta.enc, fake-meta.enc, b_/t_/fb_/ft_<uuid>.enc,
+ * intr_<ts>.enc, .nomedia.
  *
- * Internal storage (filesDir + SharedPreferences) is now only a cache /
- * pre-v1.3 backup: after migration the internal copy is KEPT (never deleted
- * by migration) and flagged, so a failed folder can never lose data.
- * Never log the folder URI or file names — only counts/sizes.
+ * Migration sources, in priority order, are copied + SHA-256/size verified
+ * with the manifest LAST and never deleted: v1.4 fallback folder, v1.3 SAF
+ * chosen folder, pre-v1.3 internal vault. A damaged .LockMyX manifest is
+ * never overwritten.
+ *
+ * Fallback (only if the user declines all-files access): app-specific
+ * external .LockMyX. It does NOT survive uninstall — the UI warns clearly.
  */
 object VaultFolder {
     const val MANIFEST = "lockmyx.json"
     private const val MANIFEST_BAK = "lockmyx.json.bak"
-    private const val PREF_URI = "folder_uri"
-    private const val PREF_NAME = "folder_name"
-    private const val PREF_MIGRATED = "migrated_internal"
-    private const val PREF_INTERNAL_BACKUP = "internal_backup_kept"
+    private const val PREF_SAF_URI = "folder_uri" // v1.3 source, kept as backup
+    private const val PREF_MIGRATED = "hidden_migrated"
+    private const val PREF_MODE = "vault_mode" // "root" | "fallback"
 
     @Volatile var suppressSettingsSync = false
-    @Volatile private var cachedUri: String? = null
-    @Volatile private var index: MutableMap<String, DocumentFile>? = null
     @Volatile private var manifestCache: JSONObject? = null
+    @Volatile private var manifestDir: String? = null
 
     enum class FolderState { NO_FOLDER, PERMISSION_LOST, EMPTY, SKELETON, EXISTING_VAULT, CORRUPT }
 
-    // ---------- chosen folder / permission ----------
-    fun treeUri(ctx: Context): Uri? =
-        Prefs(ctx).sp.getString(PREF_URI, null)?.let { Uri.parse(it) }
+    // ---------- locations / permission ----------
+    fun hasAllFilesAccess(ctx: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else ContextCompat.checkSelfPermission(ctx,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-    fun folderName(ctx: Context): String? = Prefs(ctx).sp.getString(PREF_NAME, null)
+    fun rootHiddenDir(): File =
+        File(Environment.getExternalStorageDirectory(), ".LockMyX")
+
+    fun fallbackDir(ctx: Context): File =
+        File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, ".LockMyX")
+
+    /** Live vault dir, or null. If .LockMyX exists in root but permission is
+     *  missing, returns null instead of masking it with the fallback. */
+    fun activeDir(ctx: Context): File? {
+        val root = rootHiddenDir()
+        if (hasAllFilesAccess(ctx)) return root.takeIf { it.isDirectory }
+        if (root.isDirectory) return null
+        return fallbackDir(ctx).takeIf { it.isDirectory }
+    }
+
+    fun usingFallback(ctx: Context): Boolean =
+        activeDir(ctx)?.absolutePath == fallbackDir(ctx).absolutePath
+
+    fun rootVaultInaccessible(ctx: Context): Boolean =
+        !hasAllFilesAccess(ctx) && rootHiddenDir().isDirectory
+
+    /** Compatibility for VaultStore: non-null once the vault dir exists. */
+    fun treeUri(ctx: Context): Uri? = activeDir(ctx)?.let { Uri.fromFile(it) }
+
+    fun folderName(ctx: Context): String =
+        if (usingFallback(ctx)) ".LockMyX (app folder — uninstall deletes it)"
+        else ".LockMyX"
+
     fun migratedFromInternal(ctx: Context): Boolean =
         Prefs(ctx).sp.getBoolean(PREF_MIGRATED, false)
-    fun internalBackupKept(ctx: Context): Boolean =
-        Prefs(ctx).sp.getBoolean(PREF_INTERNAL_BACKUP, false)
 
-    fun takePermission(ctx: Context, uri: Uri) {
-        ctx.contentResolver.takePersistableUriPermission(
-            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-    }
+    fun permissionIntent(ctx: Context): Intent =
+        if (Build.VERSION.SDK_INT >= 30) Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:" + ctx.packageName))
+        else Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:" + ctx.packageName))
 
-    fun hasPermission(ctx: Context, uri: Uri): Boolean = try {
-        ctx.contentResolver.persistedUriPermissions.any {
-            it.uri == uri && it.isReadPermission && it.isWritePermission
-        }
-    } catch (_: Throwable) { false }
+    fun invalidate() { manifestCache = null; manifestDir = null }
 
-    fun rootFor(ctx: Context, uri: Uri): DocumentFile? = try {
-        DocumentFile.fromTreeUri(ctx, uri)?.takeIf {
-            it.exists() && it.isDirectory && it.canRead() && it.canWrite()
-        }
-    } catch (t: Throwable) {
-        AppLog.error("folder", "root check failed", t); null
-    }
-
-    fun root(ctx: Context): DocumentFile? {
-        val uri = treeUri(ctx) ?: return null
-        if (!hasPermission(ctx, uri)) return null
-        return rootFor(ctx, uri)
-    }
-
-    fun adopt(ctx: Context, uri: Uri, name: String?) {
-        Prefs(ctx).sp.edit().putString(PREF_URI, uri.toString())
-            .putString(PREF_NAME, name ?: "LockMyX").apply()
-        invalidate()
-    }
-
-    fun invalidate() { index = null; cachedUri = null; manifestCache = null }
-
-    /** Inspect a candidate folder WITHOUT adopting it. */
-    fun inspect(ctx: Context, uri: Uri): FolderState {
-        val root = rootFor(ctx, uri) ?: return FolderState.PERMISSION_LOST
-        val files = listRoot(root)
-        val manifestFile = files[MANIFEST] ?: files[MANIFEST_BAK]
+    private fun inspectDir(dir: File): FolderState {
+        val manifestFile = File(dir, MANIFEST).takeIf { it.isFile }
+            ?: File(dir, MANIFEST_BAK).takeIf { it.isFile }
             ?: return FolderState.EMPTY
-        val manifest = readManifestFrom(ctx, files) ?: return FolderState.CORRUPT
+        val manifest = parseManifestFile(manifestFile)
+            ?: parseManifestFile(File(dir, MANIFEST_BAK))
+            ?: return FolderState.CORRUPT
         val rec = manifest.optJSONObject("vault")
         return if (rec != null && rec.optString("wrapped").isNotEmpty())
             FolderState.EXISTING_VAULT else FolderState.SKELETON
     }
 
-    /** State of the currently adopted folder. */
     fun currentState(ctx: Context): FolderState {
-        val uri = treeUri(ctx) ?: return FolderState.NO_FOLDER
-        if (!hasPermission(ctx, uri)) return FolderState.PERMISSION_LOST
-        return inspect(ctx, uri)
+        if (rootVaultInaccessible(ctx)) return FolderState.PERMISSION_LOST
+        val dir = activeDir(ctx) ?: return FolderState.NO_FOLDER
+        return inspectDir(dir)
     }
 
-    // ---------- file index (listFiles is slow: cache it) ----------
-    private fun listRoot(root: DocumentFile): MutableMap<String, DocumentFile> {
-        val map = mutableMapOf<String, DocumentFile>()
-        try {
-            root.listFiles().forEach { f ->
-                val n = f.name
-                if (n != null && f.isFile) map[n] = f
-            }
-        } catch (t: Throwable) { AppLog.error("folder", "listFiles failed", t) }
-        return map
-    }
+    // ---------- flat file access in the active dir ----------
+    private fun dirOrThrow(ctx: Context): File = activeDir(ctx)
+        ?: throw IOException("Vault folder .LockMyX is not available. " +
+            "Allow all-files access for LockMyX.")
 
-    @Synchronized
-    fun refreshIndex(ctx: Context): MutableMap<String, DocumentFile> {
-        val uri = treeUri(ctx)?.toString()
-        val root = root(ctx) ?: throw IOException("Vault folder is not available. Choose the folder again.")
-        val map = listRoot(root)
-        index = map; cachedUri = uri
-        return map
+    private fun safeFile(ctx: Context, name: String): File {
+        require(!name.contains('/') && !name.contains('\\') && name != "..") {
+            "Bad vault file name" }
+        return File(dirOrThrow(ctx), name)
     }
-
-    @Synchronized
-    private fun index(ctx: Context): MutableMap<String, DocumentFile> {
-        val uri = treeUri(ctx)?.toString()
-        val cur = index
-        if (cur != null && cachedUri == uri) return cur
-        return refreshIndex(ctx)
-    }
-
-    fun find(ctx: Context, name: String): DocumentFile? = try {
-        index(ctx)[name] ?: root(ctx)?.findFile(name)?.also {
-            if (it.isFile) index(ctx)[name] = it
-        }
-    } catch (t: Throwable) { AppLog.error("folder", "find failed", t); null }
 
     fun listNames(ctx: Context, prefix: String): List<String> = try {
-        index(ctx).keys.filter { it.startsWith(prefix) }
+        dirOrThrow(ctx).listFiles()?.filter { it.isFile && it.name.startsWith(prefix) }
+            ?.map { it.name } ?: emptyList()
     } catch (_: Throwable) { emptyList() }
 
-    fun exists(ctx: Context, name: String): Boolean = find(ctx, name) != null
+    fun exists(ctx: Context, name: String): Boolean = try {
+        safeFile(ctx, name).isFile
+    } catch (_: Throwable) { false }
 
-    fun openInput(ctx: Context, name: String): InputStream? {
-        val f = find(ctx, name) ?: return null
-        return ctx.contentResolver.openInputStream(f.uri)
-    }
+    fun openInput(ctx: Context, name: String): InputStream? = try {
+        safeFile(ctx, name).takeIf { it.isFile }?.let { FileInputStream(it) }
+    } catch (t: Throwable) { AppLog.error("folder", "openInput failed", t); null }
 
     fun openInputOrThrow(ctx: Context, name: String): InputStream =
-        openInput(ctx, name) ?: throw IOException("Vault file missing in folder: $name")
+        openInput(ctx, name) ?: throw IOException("Vault file missing in .LockMyX: $name")
 
-    /**
-     * Open [name] for writing, truncating if it exists, creating it if not.
-     * If the provider creates a different name (collision rename / appended
-     * extension) that file is deleted and we fail loudly instead of silently
-     * writing vault data under a name we will never find again.
-     */
     fun openOutput(ctx: Context, name: String): OutputStream {
-        val existing = find(ctx, name)
-        if (existing != null) {
-            return ctx.contentResolver.openOutputStream(existing.uri, "wt")
-                ?: throw IOException("Could not open vault file for writing")
-        }
-        val root = root(ctx) ?: throw IOException("Vault folder is not available. Choose the folder again.")
-        val mime = if (name.endsWith(".json")) "application/json" else "application/octet-stream"
-        val created = root.createFile(mime, name)
-            ?: throw IOException("Could not create file in vault folder")
-        if (created.name != name) {
-            try { created.delete() } catch (_: Throwable) { }
-            throw IOException("Folder provider renamed the file; choose a different folder")
-        }
-        synchronized(this) { index(ctx)[name] = created }
-        return ctx.contentResolver.openOutputStream(created.uri, "wt")
-            ?: throw IOException("Could not open vault file for writing")
+        val f = safeFile(ctx, name)
+        f.parentFile?.mkdirs()
+        return FileOutputStream(f, false)
     }
 
-    fun delete(ctx: Context, name: String): Boolean {
-        val f = find(ctx, name) ?: return false
-        val ok = try { f.delete() } catch (_: Throwable) { false }
-        if (ok) synchronized(this) { index?.remove(name) }
-        return ok
-    }
+    fun delete(ctx: Context, name: String): Boolean = try {
+        safeFile(ctx, name).delete()
+    } catch (_: Throwable) { false }
 
     /** Overwrite with zeros (bounded memory), then delete. Best effort. */
     fun shred(ctx: Context, name: String) {
         try {
-            val f = find(ctx, name) ?: return
-            val len = try { f.length() } catch (_: Throwable) { 0L }
-            if (len > 0) ctx.contentResolver.openOutputStream(f.uri, "wt")?.use { out ->
+            val f = safeFile(ctx, name)
+            if (f.isFile && f.length() > 0) RandomAccessFile(f, "rw").use { raf ->
                 val zeros = ByteArray(64 * 1024)
-                var left = len
+                var left = raf.length(); raf.seek(0)
                 while (left > 0) {
                     val n = minOf(left, zeros.size.toLong()).toInt()
-                    out.write(zeros, 0, n); left -= n
+                    raf.write(zeros, 0, n); left -= n
                 }
-                out.flush()
+                raf.fd.sync()
             }
         } catch (_: Throwable) { }
         delete(ctx, name)
     }
 
-    /**
-     * Atomic-ish replace: write tmp, keep previous as <name>.bak for the
-     * manifest/meta, delete target, rename tmp. If rename is unsupported,
-     * copy tmp over the target and delete tmp. A crash in between leaves
-     * the .bak, which readers fall back to.
-     */
     fun writeBytesAtomic(ctx: Context, name: String, bytes: ByteArray) {
         val tmp = "$name.tmp-${System.nanoTime()}.enc"
         try {
@@ -237,7 +190,6 @@ object VaultFolder {
     }
 
     fun replaceWithTmp(ctx: Context, tmp: String, name: String) {
-        // keep a .bak of the current manifest/meta before replacing it
         if (name == MANIFEST || name.endsWith("-meta.enc")) {
             try {
                 openInput(ctx, name)?.use { input ->
@@ -245,69 +197,59 @@ object VaultFolder {
                 }
             } catch (t: Throwable) { AppLog.error("folder", "bak copy failed", t) }
         }
-        val tmpFile = find(ctx, tmp) ?: throw IOException("Temporary vault file missing")
-        delete(ctx, name)
-        val renamed = try { tmpFile.renameTo(name) } catch (_: Throwable) { false }
-        if (renamed && tmpFile.name == name) {
-            synchronized(this) { index?.remove(tmp); index?.put(name, tmpFile) }
-            return
+        val tmpFile = safeFile(ctx, tmp)
+        if (!tmpFile.isFile) throw IOException("Temporary vault file missing")
+        val dest = safeFile(ctx, name)
+        if (dest.exists()) dest.delete()
+        if (!tmpFile.renameTo(dest)) {
+            FileInputStream(tmpFile).use { input ->
+                FileOutputStream(dest).use { out -> input.copyTo(out, 64 * 1024); out.flush() }
+            }
+            tmpFile.delete()
         }
-        // rename unsupported / refused: copy over, then remove tmp
-        openInput(ctx, tmp)?.use { input ->
-            openOutput(ctx, name).use { out -> input.copyTo(out, 64 * 1024); out.flush() }
-        } ?: throw IOException("Temporary vault file unreadable")
-        delete(ctx, tmp)
     }
 
     fun readBytes(ctx: Context, name: String): ByteArray? =
         openInput(ctx, name)?.use { it.readBytes() }
 
-    /** Read with .bak fallback (manifest / meta crash safety). */
     fun readBytesWithBak(ctx: Context, name: String): ByteArray? =
         readBytes(ctx, name) ?: readBytes(ctx, "$name.bak")
 
     // ---------- manifest (key file + settings) ----------
-    private fun readManifestFrom(ctx: Context, files: Map<String, DocumentFile>): JSONObject? {
-        for (name in listOf(MANIFEST, MANIFEST_BAK)) {
-            val f = files[name] ?: continue
-            try {
-                val text = ctx.contentResolver.openInputStream(f.uri)?.use {
-                    String(it.readBytes(), Charsets.UTF_8)
-                } ?: continue
-                val json = JSONObject(text)
-                if (json.optString("app") == "LockMyX") return json
-            } catch (t: Throwable) { AppLog.error("folder", "manifest parse failed", t) }
+    private fun parseManifestFile(f: File): JSONObject? = try {
+        if (!f.isFile) null else {
+            val json = JSONObject(String(f.readBytes(), Charsets.UTF_8))
+            if (json.optString("app") == "LockMyX") json else null
         }
-        return null
-    }
+    } catch (t: Throwable) { AppLog.error("folder", "manifest parse failed", t); null }
 
     @Synchronized
     fun manifest(ctx: Context, forceReload: Boolean = false): JSONObject? {
-        if (!forceReload) manifestCache?.let { return it }
-        val root = root(ctx) ?: return null
-        val parsed = readManifestFrom(ctx, listRoot(root))
-        manifestCache = parsed
+        val dir = activeDir(ctx) ?: return null
+        if (!forceReload && manifestCache != null && manifestDir == dir.absolutePath)
+            return manifestCache
+        val parsed = parseManifestFile(File(dir, MANIFEST))
+            ?: parseManifestFile(File(dir, MANIFEST_BAK))
+        manifestCache = parsed; manifestDir = dir.absolutePath
         return parsed
     }
 
     fun skeleton(): JSONObject = JSONObject().apply {
-        put("app", "LockMyX"); put("version", 2)
+        put("app", "LockMyX"); put("version", 3)
         put("created", System.currentTimeMillis())
     }
 
     @Synchronized
     fun updateManifest(ctx: Context, mutate: (JSONObject) -> Unit): JSONObject {
         val current = manifest(ctx) ?: skeleton()
-        // deep copy so a failed write does not poison the cache
         val next = JSONObject(current.toString())
         mutate(next)
-        next.put("app", "LockMyX"); next.put("version", 2)
+        next.put("app", "LockMyX"); next.put("version", 3)
         writeBytesAtomic(ctx, MANIFEST, next.toString().toByteArray(Charsets.UTF_8))
-        manifestCache = next
+        manifestCache = next; manifestDir = activeDir(ctx)?.absolutePath
         return next
     }
 
-    /** Wrapped master-key record for "vault" / "fake", or null. */
     fun record(ctx: Context, vaultName: String): JSONObject? {
         val rec = manifest(ctx)?.optJSONObject(vaultName) ?: return null
         return if (rec.optString("wrapped").isNotEmpty()) rec else null
@@ -327,7 +269,7 @@ object VaultFolder {
         updateManifest(ctx) { it.remove(vaultName) }
     }
 
-    // ---------- settings mirror (folder copy survives reinstall) ----------
+    // ---------- settings mirror (survives reinstall in .LockMyX) ----------
     fun settingsJson(prefs: Prefs): JSONObject = JSONObject().apply {
         put("dark", prefs.darkMode); put("sysTheme", prefs.followSystemTheme)
         put("autoLock", prefs.autoLockSec); put("intruder", prefs.intruderOn)
@@ -350,10 +292,9 @@ object VaultFolder {
         } finally { suppressSettingsSync = false }
     }
 
-    /** Called by Prefs setters; writes the settings mirror off-thread. */
     fun onSettingChanged(ctx: Context) {
         if (suppressSettingsSync) return
-        if (treeUri(ctx) == null) return
+        if (activeDir(ctx) == null) return
         Thread {
             try {
                 if (manifest(ctx) != null)
@@ -376,33 +317,37 @@ object VaultFolder {
         return digest.digest().joinToString("") { "%02x".format(it) } to total
     }
 
-    /** Copy [openSrc] to folder file [destName]; verify size + SHA-256 by
-     *  reading the destination back. Skips the copy if already identical
-     *  (resume after an interrupted migration). */
+    /** Copy to active-dir [destName]; verify size + SHA-256 read-back.
+     *  Skips if already identical (resume; also same-file safety). */
     fun copyVerified(ctx: Context, destName: String, openSrc: () -> InputStream) {
         val (srcHash, srcSize) = openSrc().use { sha256(it) }
-        val existing = find(ctx, destName)
-        if (existing != null && existing.length() == srcSize) {
-            val (hash, size) = openInputOrThrow(ctx, destName).use { sha256(it) }
+        val dest = safeFile(ctx, destName)
+        if (dest.isFile && dest.length() == srcSize) {
+            val (hash, size) = FileInputStream(dest).use { sha256(it) }
             if (hash == srcHash && size == srcSize) return
         }
         openSrc().use { input ->
-            openOutput(ctx, destName).use { out -> input.copyTo(out, 64 * 1024); out.flush() }
+            FileOutputStream(dest, false).use { out ->
+                input.copyTo(out, 64 * 1024); out.flush()
+            }
         }
-        val (hash, size) = openInputOrThrow(ctx, destName).use { sha256(it) }
+        val (hash, size) = FileInputStream(dest).use { sha256(it) }
         if (hash != srcHash || size != srcSize)
             throw IOException("Copy verification failed for a vault file (size/hash mismatch)")
     }
 
-    // ---------- legacy internal vault / migration ----------
+    // ---------- migration sources ----------
     fun legacyExists(ctx: Context): Boolean {
         val sp = Prefs(ctx).sp
         if (sp.contains("vault_wrapped") || sp.contains("fake_wrapped")) return true
-        return File(ctx.filesDir, "vault/meta.enc").exists() ||
-            File(ctx.filesDir, "fake/meta.enc").exists()
+        if (File(ctx.filesDir, "vault/meta.enc").exists() ||
+            File(ctx.filesDir, "fake/meta.enc").exists()) return true
+        if (safManifest(ctx) != null) return true
+        val fb = fallbackDir(ctx)
+        return fb.isDirectory && parseManifestFile(File(fb, MANIFEST)) != null &&
+            activeDir(ctx)?.absolutePath != fb.absolutePath
     }
 
-    /** Internal files mapped to flat folder names. */
     fun internalFiles(ctx: Context): List<Pair<String, File>> {
         val out = mutableListOf<Pair<String, File>>()
         fun addVault(dirName: String, metaName: String, blobPrefix: String, thumbPrefix: String) {
@@ -423,117 +368,140 @@ object VaultFolder {
         return out
     }
 
+    private fun relevant(name: String): Boolean =
+        name == MANIFEST || name == MANIFEST_BAK || name.endsWith("-meta.enc") ||
+        name.endsWith("-meta.enc.bak") || name.startsWith("b_") ||
+        name.startsWith("t_") || name.startsWith("fb_") ||
+        name.startsWith("ft_") || name.startsWith("intr_")
+
+    private class Src(val name: String, val size: Long, val open: () -> InputStream)
+
+    private fun safFiles(ctx: Context): List<Src> = try {
+        val uri = Prefs(ctx).sp.getString(PREF_SAF_URI, null)?.let { Uri.parse(it) }
+            ?: return emptyList()
+        val root = DocumentFile.fromTreeUri(ctx, uri) ?: return emptyList()
+        if (!root.exists() || !root.isDirectory) emptyList()
+        else root.listFiles().filter { it.isFile && it.name != null && relevant(it.name!!) }
+            .map { f -> Src(f.name!!, try { f.length() } catch (_: Throwable) { 0L }) {
+                ctx.contentResolver.openInputStream(f.uri)
+                    ?: throw IOException("Could not read a vault file from the old folder")
+            } }
+    } catch (t: Throwable) {
+        AppLog.error("folder", "old SAF folder read failed", t); emptyList()
+    }
+
+    private fun safManifest(ctx: Context): JSONObject? = try {
+        safFiles(ctx).firstOrNull { it.name == MANIFEST }?.open()?.use {
+            val json = JSONObject(String(it.readBytes(), Charsets.UTF_8))
+            if (json.optString("app") == "LockMyX") json else null
+        }
+    } catch (_: Throwable) { null }
+
     data class MigrationResult(val ok: Boolean, val message: String,
                                val files: Int = 0, val bytes: Long = 0)
 
     /**
-     * Migrate the pre-v1.3 internal vault into [uri] folder: copy + verify
-     * (SHA-256 + size) every file, write the manifest LAST (commit point),
-     * then adopt the folder. The internal copy is kept as a backup and is
-     * never deleted here. On failure nothing is switched; partial copies in
-     * the folder are inert (no manifest) and a retry resumes/skips verified
-     * files. Must be called off the UI thread.
+     * Automatic setup: create .LockMyX (root with all-files access, else
+     * fallback only when [allowFallback]), auto-detect an existing vault,
+     * or migrate old vaults in copy+verify, manifest last, sources kept.
+     * Must be called off the UI thread.
      */
-    fun migrateInternalTo(ctx: Context, uri: Uri,
-                          progress: (done: Int, total: Int) -> Unit): MigrationResult {
-        val state = inspect(ctx, uri)
-        if (state == FolderState.EXISTING_VAULT)
-            return MigrationResult(false, "existing")
-        if (state == FolderState.CORRUPT)
-            return MigrationResult(false, "That folder has a damaged LockMyX file. Choose another folder.")
-        if (state == FolderState.PERMISSION_LOST)
-            return MigrationResult(false, "Folder permission was not given. Choose the folder again and tap Allow / Use this folder.")
-        // Remember the pending folder first so a crash mid-migration resumes
-        // on next launch (folder set + no manifest + internal vault = retry).
-        val root = rootFor(ctx, uri)
-        adopt(ctx, uri, root?.name)
-        refreshIndex(ctx)
-        val files = internalFiles(ctx)
-        var bytes = 0L
+    fun prepareAutomatic(ctx: Context, allowFallback: Boolean,
+                         progress: (done: Int, total: Int) -> Unit): MigrationResult {
+        val hasAccess = hasAllFilesAccess(ctx)
+        if (!hasAccess && rootHiddenDir().isDirectory)
+            return MigrationResult(false, "permission")
+        if (!hasAccess && !allowFallback)
+            return MigrationResult(false, "permission")
+        val dest = if (hasAccess) rootHiddenDir() else fallbackDir(ctx)
         try {
-            files.forEachIndexed { i, (destName, src) ->
-                copyVerified(ctx, destName) { src.inputStream() }
-                bytes += src.length()
-                progress(i + 1, files.size)
+            if (!dest.isDirectory && !dest.mkdirs() && !dest.isDirectory)
+                return MigrationResult(false,
+                    "Could not create .LockMyX folder. Allow all-files access and try again.")
+            try { File(dest, ".nomedia").takeIf { !it.exists() }?.createNewFile() }
+            catch (_: Throwable) { }
+            Prefs(ctx).sp.edit()
+                .putString(PREF_MODE, if (hasAccess) "root" else "fallback").apply()
+            invalidate()
+            when (inspectDir(dest)) {
+                FolderState.EXISTING_VAULT -> {
+                    manifest(ctx, forceReload = true); applySettings(ctx)
+                    AppLog.log("folder", ".LockMyX existing vault auto-detected")
+                    return MigrationResult(true, "existing")
+                }
+                FolderState.CORRUPT -> return MigrationResult(false,
+                    ".LockMyX folder-এ LockMyX-এর ফাইল নষ্ট আছে। কিছু overwrite করা হয়নি।\n" +
+                    "The .LockMyX folder has a damaged LockMyX file. Nothing was overwritten.")
+                else -> { }
             }
-            // manifest last = commit point
+            // Gather sources by priority; first name wins.
+            val byName = LinkedHashMap<String, Src>()
+            fun addAll(list: List<Src>) { list.forEach { byName.putIfAbsent(it.name, it) } }
+            val fb = fallbackDir(ctx)
+            if (dest.absolutePath != fb.absolutePath && fb.isDirectory) {
+                addAll(fb.listFiles()?.filter { it.isFile && relevant(it.name) }
+                    ?.map { f -> Src(f.name, f.length()) { FileInputStream(f) } }
+                    ?: emptyList())
+            }
+            addAll(safFiles(ctx))
+            addAll(internalFiles(ctx).map { (name, f) ->
+                Src(name, f.length()) { FileInputStream(f) } })
+            val sources = byName.values.toList()
+            val manifestSrc = byName[MANIFEST]
             val sp = Prefs(ctx).sp
-            updateManifest(ctx) { m ->
-                listOf("vault", "fake").forEach { name ->
-                    val wrapped = sp.getString("${name}_wrapped", null)
-                    if (wrapped != null) m.put(name, JSONObject().apply {
-                        put("salt", sp.getString("${name}_salt", ""))
-                        put("wrapped", wrapped)
-                        put("iter", sp.getInt("${name}_iter", Crypto.PBKDF2_ITERATIONS))
-                        put("pinlen", sp.getInt("${name}_pinlen", 6))
-                    })
-                }
-                m.put("settings", settingsJson(Prefs(ctx)))
-                m.put("migratedFromInternal", true)
+            val hasInternalRecord = sp.contains("vault_wrapped") ||
+                sp.contains("fake_wrapped")
+            var bytes = 0L
+            if (sources.isEmpty() && !hasInternalRecord) {
+                if (manifest(ctx) == null)
+                    updateManifest(ctx) { it.put("settings", settingsJson(Prefs(ctx))) }
+                AppLog.log("folder", ".LockMyX created fresh fallback=${!hasAccess}")
+                return MigrationResult(true, "fresh")
             }
-            // read the manifest back and check the key record survived
+            val ordered = sources.sortedBy { if (it.name == MANIFEST) 1 else 0 }
+            ordered.forEachIndexed { i, src ->
+                copyVerified(ctx, src.name, src.open)
+                bytes += src.size
+                progress(i + 1, ordered.size)
+            }
+            if (manifestSrc == null) {
+                // internal-only vault: build manifest from prefs, last.
+                updateManifest(ctx) { m ->
+                    listOf("vault", "fake").forEach { name ->
+                        val wrapped = sp.getString("${name}_wrapped", null)
+                        if (wrapped != null) m.put(name, JSONObject().apply {
+                            put("salt", sp.getString("${name}_salt", ""))
+                            put("wrapped", wrapped)
+                            put("iter", sp.getInt("${name}_iter", Crypto.PBKDF2_ITERATIONS))
+                            put("pinlen", sp.getInt("${name}_pinlen", 6))
+                        })
+                    }
+                    m.put("settings", settingsJson(Prefs(ctx)))
+                    m.put("migratedToHidden", true)
+                }
+            }
             val check = manifest(ctx, forceReload = true)
-            if (sp.contains("vault_wrapped") &&
-                check?.optJSONObject("vault")?.optString("wrapped") !=
-                    sp.getString("vault_wrapped", null))
-                throw IOException("Manifest verification failed")
-            sp.edit().putBoolean(PREF_MIGRATED, true)
-                .putBoolean(PREF_INTERNAL_BACKUP, true).apply()
-            AppLog.log("folder", "migration ok files=${files.size} bytes=$bytes internal backup kept")
-            return MigrationResult(true, "ok", files.size, bytes)
-        } catch (t: Throwable) {
-            AppLog.error("folder", "migration failed files=${files.size}", t)
-            return MigrationResult(false,
-                "Migration did not finish: ${t.message}. Your old vault inside the app is untouched. " +
-                "Choose the same folder and try again.")
-        }
-    }
-
-    /** Change folder: copy the whole current folder to a new empty folder,
-     *  verify, manifest last, then switch. Old folder is kept untouched. */
-    fun copyFolderTo(ctx: Context, destUri: Uri,
-                     progress: (done: Int, total: Int) -> Unit): MigrationResult {
-        val state = inspect(ctx, destUri)
-        if (state == FolderState.EXISTING_VAULT)
-            return MigrationResult(false, "That folder already has a LockMyX vault. Choose an empty folder.")
-        if (state == FolderState.CORRUPT || state == FolderState.PERMISSION_LOST)
-            return MigrationResult(false, "That folder cannot be used. Choose another folder and tap Allow / Use this folder.")
-        val srcUri = treeUri(ctx) ?: return MigrationResult(false, "No current vault folder")
-        if (destUri == srcUri) return MigrationResult(false, "That is already your vault folder.")
-        val names = refreshIndex(ctx).keys.filter {
-            it == MANIFEST || it.endsWith("-meta.enc") || it.startsWith("b_") ||
-            it.startsWith("t_") || it.startsWith("fb_") || it.startsWith("ft_") ||
-            it.startsWith("intr_")
-        }.sortedBy { if (it == MANIFEST) 1 else 0 } // manifest last
-        // Read all source streams via the OLD folder, write via a temporary
-        // adoption of the new one, then switch for real only on success.
-        val srcRoot = root(ctx) ?: return MigrationResult(false, "Current vault folder is not available")
-        val srcFiles = listRoot(srcRoot)
-        val oldName = folderName(ctx)
-        adopt(ctx, destUri, rootFor(ctx, destUri)?.name)
-        refreshIndex(ctx)
-        var bytes = 0L
-        try {
-            names.forEachIndexed { i, name ->
-                val src = srcFiles[name] ?: throw IOException("Vault file missing in current folder")
-                copyVerified(ctx, name) {
-                    ctx.contentResolver.openInputStream(src.uri)
-                        ?: throw IOException("Could not read a vault file")
-                }
-                bytes += src.length()
-                progress(i + 1, names.size)
-            }
-            manifest(ctx, forceReload = true)
                 ?: throw IOException("Manifest verification failed")
-            AppLog.log("folder", "folder change ok files=${names.size} bytes=$bytes old folder kept")
-            return MigrationResult(true, "ok", names.size, bytes)
+            if (manifestSrc != null) {
+                val srcJson = manifestSrc.open().use {
+                    JSONObject(String(it.readBytes(), Charsets.UTF_8)) }
+                val srcWrapped = srcJson.optJSONObject("vault")?.optString("wrapped")
+                if (!srcWrapped.isNullOrEmpty() &&
+                    check.optJSONObject("vault")?.optString("wrapped") != srcWrapped)
+                    throw IOException("Manifest verification failed")
+            }
+            sp.edit().putBoolean(PREF_MIGRATED, true).apply()
+            applySettings(ctx)
+            AppLog.log("folder",
+                ".LockMyX migration ok files=${ordered.size} bytes=$bytes sources kept")
+            return MigrationResult(true, "migrated", ordered.size, bytes)
         } catch (t: Throwable) {
-            // switch back to the old folder; partial copies stay inert there
-            adopt(ctx, srcUri, oldName)
-            try { refreshIndex(ctx); manifest(ctx, forceReload = true) } catch (_: Throwable) { }
-            AppLog.error("folder", "folder change failed", t)
+            AppLog.error("folder", ".LockMyX prepare failed", t)
             return MigrationResult(false,
-                "Folder change did not finish: ${t.message}. Your vault still uses the old folder.")
+                "Vault .LockMyX folder-এ নেওয়া শেষ হয়নি: ${t.message}. " +
+                "পুরনো vault অক্ষত আছে, আবার চেষ্টা করুন।\n" +
+                "Moving the vault to .LockMyX did not finish. Your old vault " +
+                "is untouched; try again.")
         }
     }
 }
