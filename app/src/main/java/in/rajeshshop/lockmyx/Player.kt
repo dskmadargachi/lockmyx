@@ -185,7 +185,7 @@ fun MpvPlayerScreen(store: VaultStore, item: VaultItem, onBack: () -> Unit) {
                     }
                 }
             }
-            error?.let { Text(it, color = Color(0xFFFCA5A5), modifier = Modifier.padding(20.dp)) }
+            if (error != null) Text(error!!, color = Color(0xFFFCA5A5), modifier = Modifier.padding(20.dp))
         }
 
         Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {

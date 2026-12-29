@@ -345,7 +345,7 @@ fun VaultScreen(store: VaultStore, refreshKey: Int, onOpen: (VaultItem) -> Unit,
             }
             Box {
                 IconButton(onClick = { sortMenu = true }) {
-                    Icon(Icons.AutoMirrored.Filled.Sort, "Sort")
+                    Icon(Icons.Filled.Sort, "Sort")
                 }
                 DropdownMenu(sortMenu, onDismissRequest = { sortMenu = false }) {
                     listOf("Newest first", "Name A–Z", "Largest first", "Oldest first")
@@ -518,7 +518,7 @@ fun AlbumsScreen(store: VaultStore, refreshKey: Int, onOpen: (VaultItem) -> Unit
             }) { Text("Create", color = Brand.Orange) } },
             dismissButton = { TextButton(onClick = { createDialog = false }) { Text("Cancel") } })
     }
-    menuAlbum?.let { album ->
+    if (menuAlbum != null) { val album = menuAlbum!!
         AlertDialog(onDismissRequest = { menuAlbum = null }, title = { Text(album.name) },
             text = { Column {
                 TextButton(onClick = { renameAlbum = album; menuAlbum = null }) {
@@ -533,8 +533,8 @@ fun AlbumsScreen(store: VaultStore, refreshKey: Int, onOpen: (VaultItem) -> Unit
             confirmButton = {},
             dismissButton = { TextButton(onClick = { menuAlbum = null }) { Text("Cancel") } })
     }
-    renameAlbum?.let { album ->
-        var name by remember { mutableStateOf(album.name) }
+    if (renameAlbum != null) { val album = renameAlbum!!
+        var name by remember(album.id) { mutableStateOf(album.name) }
         AlertDialog(onDismissRequest = { renameAlbum = null }, title = { Text("Rename album") },
             text = { OutlinedTextField(name, { name = it }, singleLine = true,
                 modifier = Modifier.fillMaxWidth()) },
@@ -554,7 +554,12 @@ fun PhotoViewerScreen(store: VaultStore, photos: List<VaultItem>, startId: Strin
     val scope = rememberCoroutineScope()
     var index by remember { mutableStateOf(
         photos.indexOfFirst { it.id == startId }.coerceAtLeast(0)) }
-    val item = photos.getOrNull(index) ?: run { onBack(); return }
+    val item = photos.getOrNull(index)
+    if (item == null) {
+        LaunchedEffect(Unit) { onBack() }
+        Box(Modifier.fillMaxSize().background(Color.Black))
+        return
+    }
     var bytes by remember { mutableStateOf<ByteArray?>(null) }
     LaunchedEffect(item.id) {
         bytes = null
@@ -629,7 +634,7 @@ fun SlideshowScreen(store: VaultStore, photos: List<VaultItem>, onBack: () -> Un
             try { store.decryptBytes(it) } catch (_: Exception) { null } } }
     }
     Box(Modifier.fillMaxSize().background(Color.Black).clickable { playing = !playing }) {
-        bytes?.let { b ->
+        if (bytes != null) { val b = bytes!!
             val bmp = remember(b) { BitmapFactory.decodeByteArray(b, 0, b.size) }
             if (bmp != null) Image(bmp.asImageBitmap(), item?.name,
                 Modifier.fillMaxSize(), contentScale = ContentScale.Fit)

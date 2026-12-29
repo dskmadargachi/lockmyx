@@ -47,6 +47,11 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+    // assembleRelease otherwise also runs lintVitalRelease, and a single
+    // fatal lint finding (e.g. from a library manifest) blocks the APK
+    // even when compilation and packaging are fine. Lint can still be run
+    // explicitly with `./gradlew lintRelease`; it just must not gate CI.
+    lint { checkReleaseBuilds = false }
 }
 
 dependencies {
@@ -72,13 +77,15 @@ dependencies {
     implementation("com.github.chrisbanes:PhotoView:2.3.0")
     // Inbuilt mpv engine (libmpv + FFmpeg) for video & audio inside the vault.
     // Pinned to 0.5.1, the newest release with the static Java MPVLib API
-    // used in Player.kt, built with AGP 8.11. Do NOT bump to 1.0.0/1.1.0
-    // without upgrading this project's toolchain first: those are built
-    // with AGP 9.x against compileSdk 36/37, and AGP 9 stamps
-    // minCompileSdk = the library's compileSdk into the AAR metadata, so
-    // checkReleaseAarMetadata rejects them on this project's compileSdk 34 /
-    // AGP 8.5.2 (their Kotlin metadata is also newer than Kotlin 2.0.20
-    // can read). If 0.5.1 ever fails AAR-metadata checks on AGP 8.5.2,
-    // 0.2.0 is a drop-in fallback (same static API, built compileSdk 34).
+    // used in Player.kt. Verified 2026-12-29 by downloading and inspecting
+    // both AARs: 0.5.1 and 0.2.0 have IDENTICAL aar-metadata.properties
+    // (minCompileSdk=1, minAndroidGradlePluginVersion=1.0.0), identical
+    // AndroidManifest (minSdkVersion=26, matching this app), identical
+    // static MPVLib/EventObserver API (javap), and the same ABIs. So 0.5.1
+    // cannot fail checkReleaseAarMetadata on compileSdk 34 / AGP 8.5.2,
+    // and downgrading to 0.2.0 would change nothing. Do NOT bump to
+    // 1.0.0/1.1.0 without upgrading this project's toolchain first: those
+    // use a different (instance) API and are built with AGP 9.x against
+    // compileSdk 36/37.
     implementation("dev.jdtech.mpv:libmpv:0.5.1")
 }

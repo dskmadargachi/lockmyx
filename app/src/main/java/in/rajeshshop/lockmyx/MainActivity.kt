@@ -97,7 +97,9 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
 
     // flip (face-down) / shake to lock
     DisposableEffect(route, prefs.flipShakeLock) {
-        if (route !is Route.Home || !prefs.flipShakeLock) return@DisposableEffect onDispose { }
+        if (route !is Route.Home || !prefs.flipShakeLock) {
+            onDispose { }
+        } else {
         val sm = ctx.getSystemService(android.content.Context.SENSOR_SERVICE) as SensorManager
         val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         var lastShake = 0L
@@ -113,6 +115,7 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
         }
         if (accel != null) sm.registerListener(listener, accel, SensorManager.SENSOR_DELAY_UI)
         onDispose { sm.unregisterListener(listener) }
+        }
     }
 
     when (val r = route) {

@@ -156,7 +156,7 @@ fun PinSetupScreen(title: String, subtitle: String, onDone: (String) -> Unit,
         }
     }
 
-    weakWarn?.let { msg ->
+    if (weakWarn != null) { val msg = weakWarn!!
         AlertDialog(onDismissRequest = { weakWarn = null },
             title = { Text("Weak PIN") }, text = { Text(msg) },
             confirmButton = { TextButton(onClick = {
@@ -263,7 +263,7 @@ fun IntruderCapture(trigger: Int, onDone: () -> Unit) {
     val owner = LocalLifecycleOwner.current
     var started by remember(trigger) { mutableStateOf(false) }
     AndroidView(factory = { PreviewView(it) }, modifier = Modifier.size(1.dp)) { previewView ->
-        if (started) return@AndroidView
+        if (!started) {
         started = true
         val future = ProcessCameraProvider.getInstance(ctx)
         future.addListener({
@@ -291,5 +291,6 @@ fun IntruderCapture(trigger: Int, onDone: () -> Unit) {
                     })
             } catch (_: Exception) { onDone() }
         }, ContextCompat.getMainExecutor(ctx))
+        }
     }
 }
