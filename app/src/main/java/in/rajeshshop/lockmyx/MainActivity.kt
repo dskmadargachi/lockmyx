@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity() {
             LockMyXTheme(dark = dark ?: androidx.compose.foundation.isSystemInDarkTheme()) {
                 Surface(Modifier.fillMaxSize()
                     .background(MaterialTheme.colorScheme.background)) {
-                    AppRoot(real, fake, prefs, onThemeChanged = { themeTick++ })
+                    AppRoot(real, fake, prefs, onThemeChanged = { themeTick++; Unit })
                 }
             }
         }
@@ -63,7 +63,7 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
     var openItem by remember { mutableStateOf<VaultItem?>(null) }
     var slideshow by remember { mutableStateOf<List<VaultItem>?>(null) }
     var pinFlow by remember { mutableStateOf<String?>(null) } // "change" | "fake"
-    val refresh = { refreshKey++ }
+    val refresh: () -> Unit = { refreshKey++ }
 
     fun lockNow() {
         real.lock(); fake.lock()

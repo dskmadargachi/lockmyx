@@ -595,18 +595,19 @@ fun PhotoViewerScreen(store: VaultStore, photos: List<VaultItem>, startId: Strin
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val b = bytes
             if (b == null) CircularProgressIndicator(color = Brand.Orange)
-            else androidx.compose.ui.viewinterop.AndroidView(factory = { c ->
-                com.github.chrisbanes.photoview.PhotoView(c).apply {
-                    com.bumptech.glide.Glide.with(c).load(b).into(this as android.widget.ImageView)
+            else androidx.compose.ui.viewinterop.AndroidView<android.widget.ImageView>(factory = { c ->
+                android.widget.ImageView(c).apply {
+                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                    com.bumptech.glide.Glide.with(c).load(b).into(this)
                 }
-            }, update = { pv -> com.bumptech.glide.Glide.with(pv.context).load(b).into(pv as android.widget.ImageView) },
+            }, update = { pv -> com.bumptech.glide.Glide.with(pv.context).load(b).into(pv) },
                 modifier = Modifier.fillMaxSize())
-            if (index > 0) IconButton(onClick = { index-- },
+            if (index > 0) IconButton(onClick = { index--; Unit },
                 modifier = Modifier.align(Alignment.CenterStart).padding(6.dp)
                     .clip(CircleShape).background(Color.Black.copy(alpha = 0.4f))) {
                 Icon(Icons.Filled.ChevronLeft, "Previous", tint = Color.White)
             }
-            if (index < photos.size - 1) IconButton(onClick = { index++ },
+            if (index < photos.size - 1) IconButton(onClick = { index++; Unit },
                 modifier = Modifier.align(Alignment.CenterEnd).padding(6.dp)
                     .clip(CircleShape).background(Color.Black.copy(alpha = 0.4f))) {
                 Icon(Icons.Filled.ChevronRight, "Next", tint = Color.White)
