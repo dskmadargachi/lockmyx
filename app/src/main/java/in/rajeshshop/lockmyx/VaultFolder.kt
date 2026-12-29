@@ -35,9 +35,11 @@ import javax.crypto.spec.PSource
  * automatically. Uninstall/reinstall: grant all-files access once, the app
  * auto-detects .LockMyX and asks the old PIN.
  *
- * Flat layout: lockmyx.json (manifest/key file, useless without PIN),
- * lockmyx.json.bak, vault-meta.enc, fake-meta.enc, b_/t_/fb_/ft_<uuid>.enc,
- * intr_<ts>.enc, .nomedia.
+ * v1.5 subfolder layout (like .LOCKMYPIX): db/ (lockmyx.json key file +
+ * meta), .encrypt/ (blobs), .encrypt_prev/ (thumbnails), .prev/ + .prev_hd/
+ * (previews), .fencrypt/ + .fencrypt_prev/ (fake vault), intruder/,
+ * backup/. Logical file names are unchanged; subDirFor() maps name->folder.
+ * Flat v1.4 files are migrated copy+SHA-256-verify, then removed.
  *
  * Migration sources, in priority order, are copied + SHA-256/size verified
  * with the manifest LAST and never deleted: v1.4 fallback folder, v1.3 SAF
@@ -107,10 +109,10 @@ object VaultFolder {
     fun invalidate() { manifestCache = null; manifestDir = null }
 
     private fun inspectDir(dir: File): FolderState {
-        val manifestFile = File(dir, MANIFEST).takeIf { it.isFile }
-            ?: File(dir, MANIFEST_BAK).takeIf { it.isFile }
+        val manifestFile = manifestFileIn(dir)
             ?: return FolderState.EMPTY
         val manifest = parseManifestFile(manifestFile)
+            ?: parseManifestFile(File(dir, "db/$MANIFEST_BAK"))
             ?: parseManifestFile(File(dir, MANIFEST_BAK))
             ?: return FolderState.CORRUPT
         val rec = manifest.optJSONObject("vault")
@@ -124,20 +126,60 @@ object VaultFolder {
         return inspectDir(dir)
     }
 
-    // ---------- flat file access in the active dir ----------
+    // ---------- subfolder layout (v1.5, like .LOCKMYPIX) ----------
+    val SUBFOLDERS = listOf(".encrypt", ".encrypt_prev", ".prev", ".prev_hd",
+        "db", ".fencrypt", ".fencrypt_prev", "intruder", "backup")
+
+    fun subDirFor(name: String): String = when {
+        name.startsWith("fb_") -> ".fencrypt"
+        name.startsWith("ft_") -> ".fencrypt_prev"
+        name.startsWith("b_") -> ".encrypt"
+        name.startsWith("t_") -> ".encrypt_prev"
+        name.startsWith("intr_") -> "intruder"
+        else -> "db" // manifest, *-meta.enc, .bak, tmp
+    }
+
+    fun ensureSubfolders(dir: File) {
+        SUBFOLDERS.forEach { sub ->
+            val d = File(dir, sub)
+            try {
+                if (!d.isDirectory) d.mkdirs()
+                File(d, ".nomedia").takeIf { !it.exists() }?.createNewFile()
+            } catch (_: Throwable) { }
+        }
+    }
+
+    private fun manifestFileIn(dir: File): File? =
+        File(dir, "db/$MANIFEST").takeIf { it.isFile }
+            ?: File(dir, MANIFEST).takeIf { it.isFile }
+            ?: File(dir, "db/$MANIFEST_BAK").takeIf { it.isFile }
+            ?: File(dir, MANIFEST_BAK).takeIf { it.isFile }
+
     private fun dirOrThrow(ctx: Context): File = activeDir(ctx)
         ?: throw IOException("Vault folder .LockMyX is not available. " +
             "Allow all-files access for LockMyX.")
 
-    private fun safeFile(ctx: Context, name: String): File {
+    /** Write target: always the subfolder. Read target: subfolder first,
+     *  flat v1.4 file as fallback until migration moves it. */
+    private fun safeFile(ctx: Context, name: String, forWrite: Boolean = false): File {
         require(!name.contains('/') && !name.contains('\\') && name != "..") {
             "Bad vault file name" }
-        return File(dirOrThrow(ctx), name)
+        val dir = dirOrThrow(ctx)
+        val sub = File(dir, subDirFor(name) + "/" + name)
+        if (forWrite) return sub
+        if (sub.isFile) return sub
+        val flat = File(dir, name)
+        return if (flat.isFile) flat else sub
     }
 
     fun listNames(ctx: Context, prefix: String): List<String> = try {
-        dirOrThrow(ctx).listFiles()?.filter { it.isFile && it.name.startsWith(prefix) }
-            ?.map { it.name } ?: emptyList()
+        val dir = dirOrThrow(ctx)
+        val names = LinkedHashSet<String>()
+        listOf(File(dir, subDirFor(prefix + "x")), dir).forEach { d ->
+            d.listFiles()?.filter { it.isFile && it.name.startsWith(prefix) }
+                ?.forEach { names += it.name }
+        }
+        names.toList()
     } catch (_: Throwable) { emptyList() }
 
     fun exists(ctx: Context, name: String): Boolean = try {
@@ -152,20 +194,25 @@ object VaultFolder {
         openInput(ctx, name) ?: throw IOException("Vault file missing in .LockMyX: $name")
 
     fun openOutput(ctx: Context, name: String): OutputStream {
-        val f = safeFile(ctx, name)
+        val f = safeFile(ctx, name, forWrite = true)
         f.parentFile?.mkdirs()
         return FileOutputStream(f, false)
     }
 
     fun delete(ctx: Context, name: String): Boolean = try {
-        safeFile(ctx, name).delete()
+        val dir = dirOrThrow(ctx)
+        val a = File(dir, subDirFor(name) + "/" + name).delete()
+        val b = File(dir, name).delete()
+        a || b
     } catch (_: Throwable) { false }
 
     /** Overwrite with zeros (bounded memory), then delete. Best effort. */
     fun shred(ctx: Context, name: String) {
         try {
-            val f = safeFile(ctx, name)
-            if (f.isFile && f.length() > 0) RandomAccessFile(f, "rw").use { raf ->
+            val dir0 = dirOrThrow(ctx)
+            listOf(File(dir0, subDirFor(name) + "/" + name), File(dir0, name))
+                .filter { it.isFile }.forEach { f ->
+            if (f.length() > 0) RandomAccessFile(f, "rw").use { raf ->
                 val zeros = ByteArray(64 * 1024)
                 var left = raf.length(); raf.seek(0)
                 while (left > 0) {
@@ -173,6 +220,7 @@ object VaultFolder {
                     raf.write(zeros, 0, n); left -= n
                 }
                 raf.fd.sync()
+            }
             }
         } catch (_: Throwable) { }
         delete(ctx, name)
@@ -199,7 +247,8 @@ object VaultFolder {
         }
         val tmpFile = safeFile(ctx, tmp)
         if (!tmpFile.isFile) throw IOException("Temporary vault file missing")
-        val dest = safeFile(ctx, name)
+        val dest = safeFile(ctx, name, forWrite = true)
+        dest.parentFile?.mkdirs()
         if (dest.exists()) dest.delete()
         if (!tmpFile.renameTo(dest)) {
             FileInputStream(tmpFile).use { input ->
@@ -228,7 +277,9 @@ object VaultFolder {
         val dir = activeDir(ctx) ?: return null
         if (!forceReload && manifestCache != null && manifestDir == dir.absolutePath)
             return manifestCache
-        val parsed = parseManifestFile(File(dir, MANIFEST))
+        val parsed = parseManifestFile(File(dir, "db/$MANIFEST"))
+            ?: parseManifestFile(File(dir, MANIFEST))
+            ?: parseManifestFile(File(dir, "db/$MANIFEST_BAK"))
             ?: parseManifestFile(File(dir, MANIFEST_BAK))
         manifestCache = parsed; manifestDir = dir.absolutePath
         return parsed
@@ -321,7 +372,8 @@ object VaultFolder {
      *  Skips if already identical (resume; also same-file safety). */
     fun copyVerified(ctx: Context, destName: String, openSrc: () -> InputStream) {
         val (srcHash, srcSize) = openSrc().use { sha256(it) }
-        val dest = safeFile(ctx, destName)
+        val dest = safeFile(ctx, destName, forWrite = true)
+        dest.parentFile?.mkdirs()
         if (dest.isFile && dest.length() == srcSize) {
             val (hash, size) = FileInputStream(dest).use { sha256(it) }
             if (hash == srcHash && size == srcSize) return
@@ -344,7 +396,7 @@ object VaultFolder {
             File(ctx.filesDir, "fake/meta.enc").exists()) return true
         if (safManifest(ctx) != null) return true
         val fb = fallbackDir(ctx)
-        return fb.isDirectory && parseManifestFile(File(fb, MANIFEST)) != null &&
+        return fb.isDirectory && manifestFileIn(fb)?.let { parseManifestFile(it) } != null &&
             activeDir(ctx)?.absolutePath != fb.absolutePath
     }
 
@@ -400,6 +452,46 @@ object VaultFolder {
     data class MigrationResult(val ok: Boolean, val message: String,
                                val files: Int = 0, val bytes: Long = 0)
 
+    /** v1.5: move flat v1.4 files into subfolders, copy+SHA-256 verify,
+     *  flat copy removed only after the subfolder copy verifies. A differing
+     *  subfolder file wins (it is newer); the flat copy is kept and logged. */
+    fun migrateFlatToSubfolders(ctx: Context, dir: File,
+                                progress: (Int, Int) -> Unit = { _, _ -> }): Int {
+        ensureSubfolders(dir)
+        val flat = dir.listFiles()?.filter { it.isFile && relevant(it.name) }
+            ?.sortedBy { if (it.name == MANIFEST) 1 else 0 } ?: return 0
+        var moved = 0
+        flat.forEachIndexed { i, f ->
+            try {
+                val dest = File(dir, subDirFor(f.name) + "/" + f.name)
+                if (dest.absolutePath != f.absolutePath) {
+                    val (srcHash, srcSize) = FileInputStream(f).use { sha256(it) }
+                    var ok = false
+                    if (dest.isFile && dest.length() == srcSize) {
+                        val (h, sz) = FileInputStream(dest).use { sha256(it) }
+                        ok = h == srcHash && sz == srcSize
+                        if (!ok) AppLog.log("folder",
+                            "flat/subfolder differ, keeping both: ${f.name}")
+                    } else if (!dest.exists()) {
+                        dest.parentFile?.mkdirs()
+                        FileInputStream(f).use { input ->
+                            FileOutputStream(dest).use { out ->
+                                input.copyTo(out, 64 * 1024); out.flush() } }
+                        val (h, sz) = FileInputStream(dest).use { sha256(it) }
+                        ok = h == srcHash && sz == srcSize
+                    }
+                    if (ok) { f.delete(); moved++ }
+                }
+            } catch (t: Throwable) {
+                AppLog.error("folder", "flat migrate failed ${f.name}", t)
+            }
+            progress(i + 1, flat.size)
+        }
+        if (moved > 0) { invalidate(); AppLog.log("folder",
+            "flat->subfolder migration moved=$moved") }
+        return moved
+    }
+
     /**
      * Automatic setup: create .LockMyX (root with all-files access, else
      * fallback only when [allowFallback]), auto-detect an existing vault,
@@ -420,17 +512,18 @@ object VaultFolder {
                     "Could not create .LockMyX folder. Allow all-files access and try again.")
             try { File(dest, ".nomedia").takeIf { !it.exists() }?.createNewFile() }
             catch (_: Throwable) { }
+            ensureSubfolders(dest)
             Prefs(ctx).sp.edit()
                 .putString(PREF_MODE, if (hasAccess) "root" else "fallback").apply()
             invalidate()
             when (inspectDir(dest)) {
                 FolderState.EXISTING_VAULT -> {
+                    migrateFlatToSubfolders(ctx, dest, progress)
                     manifest(ctx, forceReload = true); applySettings(ctx)
                     AppLog.log("folder", ".LockMyX existing vault auto-detected")
                     return MigrationResult(true, "existing")
                 }
                 FolderState.CORRUPT -> return MigrationResult(false,
-                    ".LockMyX folder-এ LockMyX-এর ফাইল নষ্ট আছে। কিছু overwrite করা হয়নি।\n" +
                     "The .LockMyX folder has a damaged LockMyX file. Nothing was overwritten.")
                 else -> { }
             }
@@ -439,9 +532,11 @@ object VaultFolder {
             fun addAll(list: List<Src>) { list.forEach { byName.putIfAbsent(it.name, it) } }
             val fb = fallbackDir(ctx)
             if (dest.absolutePath != fb.absolutePath && fb.isDirectory) {
-                addAll(fb.listFiles()?.filter { it.isFile && relevant(it.name) }
-                    ?.map { f -> Src(f.name, f.length()) { FileInputStream(f) } }
-                    ?: emptyList())
+                val dirs = listOf(fb) + SUBFOLDERS.map { File(fb, it) }
+                addAll(dirs.flatMap { d ->
+                    d.listFiles()?.filter { it.isFile && relevant(it.name) }
+                        ?.map { f -> Src(f.name, f.length()) { FileInputStream(f) } }
+                        ?: emptyList() })
             }
             addAll(safFiles(ctx))
             addAll(internalFiles(ctx).map { (name, f) ->
@@ -490,6 +585,7 @@ object VaultFolder {
                     check.optJSONObject("vault")?.optString("wrapped") != srcWrapped)
                     throw IOException("Manifest verification failed")
             }
+            migrateFlatToSubfolders(ctx, dest)
             sp.edit().putBoolean(PREF_MIGRATED, true).apply()
             applySettings(ctx)
             AppLog.log("folder",
@@ -498,10 +594,8 @@ object VaultFolder {
         } catch (t: Throwable) {
             AppLog.error("folder", ".LockMyX prepare failed", t)
             return MigrationResult(false,
-                "Vault .LockMyX folder-এ নেওয়া শেষ হয়নি: ${t.message}. " +
-                "পুরনো vault অক্ষত আছে, আবার চেষ্টা করুন।\n" +
-                "Moving the vault to .LockMyX did not finish. Your old vault " +
-                "is untouched; try again.")
+                "Moving the vault to .LockMyX did not finish: ${t.message}. " +
+                "Your old vault is untouched; try again.")
         }
     }
 }

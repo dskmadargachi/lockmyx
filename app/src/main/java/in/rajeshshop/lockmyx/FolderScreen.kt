@@ -29,9 +29,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * v1.4 gate — NO folder picker. The vault automatically lives in the hidden
+ * Gate — NO folder picker. The vault automatically lives in the hidden
  * ".LockMyX" folder in phone storage. This screen only asks for all-files
- * access (Bengali first), auto-migrates old vaults, and auto-detects an
+ * access (English only), auto-migrates old vaults, and auto-detects an
  * existing .LockMyX on reinstall so the old PIN opens it.
  */
 @Composable
@@ -58,17 +58,16 @@ fun FolderGateScreen(onReady: () -> Unit) {
             busy = false; progress = null
             when {
                 r.ok && r.message == "existing" -> {
-                    toast(ctx, "আগের vault পাওয়া গেছে। PIN দিন। · Vault found. Enter your PIN.")
+                    toast(ctx, "Vault found. Enter your PIN.")
                     onReady()
                 }
                 r.ok && r.message == "migrated" -> {
-                    toast(ctx, "Vault .LockMyX folder-এ চলে গেছে। PIN দিন।")
+                    toast(ctx, "Vault moved to .LockMyX. Enter your PIN.")
                     onReady()
                 }
                 r.ok -> onReady()
                 r.message == "permission" -> error =
-                    "সব ফাইলের অনুমতি লাগবে, নাহলে .LockMyX folder তৈরি/পড়া যাবে না।\n" +
-                    "All-files access is needed to create/read the .LockMyX folder."
+                    "All-files access is needed to create and read the .LockMyX folder."
                 else -> error = r.message
             }
         }
@@ -94,7 +93,6 @@ fun FolderGateScreen(onReady: () -> Unit) {
         ActivityResultContracts.RequestPermission()) { granted ->
         PickerGuard.end(); tick++
         if (!granted) error =
-            "Storage অনুমতি লাগবে .LockMyX folder-এর জন্য।\n" +
             "Storage permission is needed for the .LockMyX folder."
     }
 
@@ -109,7 +107,7 @@ fun FolderGateScreen(onReady: () -> Unit) {
         Spacer(Modifier.height(16.dp))
         Text("LockMyX", fontSize = 30.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(20.dp))
-        Text("ভল্টের hidden folder: .LockMyX",
+        Text("Hidden vault folder: .LockMyX",
             fontWeight = FontWeight.Bold, fontSize = 19.sp,
             color = MaterialTheme.colorScheme.onSurface)
         Spacer(Modifier.height(12.dp))
@@ -119,34 +117,35 @@ fun FolderGateScreen(onReady: () -> Unit) {
             Column(Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Folder বেছে নিতে হবে না। App নিজে ফোনের storage-এ " +
-                    "\".LockMyX\" নামে hidden folder তৈরি করবে। সব encrypted " +
-                    "ফাইল আর password-এর চাবির ফাইল ওই folder-এর ভিতরেই থাকবে।",
+                    "No folder picking. LockMyX automatically creates the " +
+                    "hidden \".LockMyX\" folder in phone storage. All encrypted " +
+                    "files and the password key file stay inside it, organized " +
+                    "in subfolders (.encrypt, db, .prev and more).",
                     fontSize = 15.sp, lineHeight = 22.sp)
                 Text(
-                    "App delete করে আবার install করলেও data ওই .LockMyX " +
-                    "folder-এই থাকবে। App নিজে folder খুঁজে নেবে, শুধু আগের " +
-                    "PIN দিলেই vault খুলবে।",
+                    "Even if the app is deleted and reinstalled, your data " +
+                    "stays in .LockMyX. The app finds the folder itself; " +
+                    "your old PIN opens the vault.",
                     fontSize = 15.sp, lineHeight = 22.sp)
                 Text(
-                    "এজন্য \"সব ফাইলের অনুমতি\" (all-files access) লাগবে। " +
-                    "পরের screen-এ LockMyX-এর পাশের switch ON করে back আসুন।",
+                    "This needs all-files access. On the next screen, turn " +
+                    "the switch ON for LockMyX and come back.",
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp, lineHeight = 20.sp)
                 Text(
-                    "No folder picking. LockMyX automatically creates the " +
-                    "hidden .LockMyX folder; reinstalling finds it again " +
-                    "and your old PIN opens the vault.",
+                    "Your files stay encrypted with AES-256-GCM. Only your " +
+                    "PIN can open them.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 13.sp, lineHeight = 19.sp)
                 if (rootInaccessible) Text(
-                    "আগের .LockMyX folder পাওয়া গেছে, কিন্তু অনুমতি ছাড়া " +
-                    "পড়া যাচ্ছে না। অনুমতি দিলেই আগের PIN-এ খুলবে।",
+                    "An existing .LockMyX folder was found, but it cannot " +
+                    "be read without permission. Allow access and your old " +
+                    "PIN will open it.",
                     color = Brand.Orange, fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp, lineHeight = 20.sp)
                 Text(
-                    "সাবধান: .LockMyX folder delete করবেন না, আর PIN ভুলে " +
-                    "গেলে data ফেরত পাওয়া যাবে না।",
+                    "Warning: do not delete the .LockMyX folder. If you " +
+                    "forget your PIN, the data cannot be recovered.",
                     color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
             }
         }
@@ -156,8 +155,8 @@ fun FolderGateScreen(onReady: () -> Unit) {
             Spacer(Modifier.height(12.dp))
             val p = progress
             Text(
-                if (p != null) "কপি ও যাচাই হচ্ছে… ${p.first}/${p.second} ফাইল\nCopying and verifying…"
-                else ".LockMyX তৈরি হচ্ছে… Please wait…",
+                if (p != null) "Copying and verifying… ${p.first}/${p.second} files"
+                else "Preparing .LockMyX… Please wait…",
                 fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(16.dp))
         }
@@ -168,7 +167,7 @@ fun FolderGateScreen(onReady: () -> Unit) {
                 try { ctx.startActivity(VaultFolder.permissionIntent(ctx)) }
                 catch (t: Throwable) {
                     PickerGuard.end()
-                    error = "Permission screen খুলল না: ${t.message}"
+                    error = "Could not open the permission screen: ${t.message}"
                 }
             } else {
                 PickerGuard.begin()
@@ -180,8 +179,8 @@ fun FolderGateScreen(onReady: () -> Unit) {
             modifier = Modifier.fillMaxWidth().height(58.dp)) {
             Icon(Icons.Filled.Folder, null, tint = Color.White)
             Spacer(Modifier.width(10.dp))
-            Text(if (hasAccess) ".LockMyX তৈরি করুন · Continue"
-                 else "সব ফাইলের অনুমতি দিন · Allow all files",
+            Text(if (hasAccess) "Continue"
+                 else "Allow all files access",
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
         }
         if (!hasAccess && !rootInaccessible) {
@@ -190,13 +189,13 @@ fun FolderGateScreen(onReady: () -> Unit) {
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(16.dp)) {
-                Text("অনুমতি ছাড়া চালান · Continue without",
+                Text("Continue without permission",
                     color = Brand.Orange, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "সাবধান: অনুমতি ছাড়া vault app-এর নিজের folder-এ থাকবে, " +
-                "app delete করলে data-ও delete হয়ে যাবে।",
+                "Warning: without permission the vault stays in the " +
+                "app folder and will be deleted if the app is deleted.",
                 color = MaterialTheme.colorScheme.error, fontSize = 13.sp,
                 lineHeight = 19.sp)
         }
@@ -209,7 +208,7 @@ fun FolderGateScreen(onReady: () -> Unit) {
                     .padding(14.dp))
         }
         Spacer(Modifier.height(20.dp))
-        Text("LockMyX v1.4 · by rajeshshop.in",
+        Text("LockMyX v1.5 · by rajeshshop.in",
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
     }
 }

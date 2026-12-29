@@ -29,7 +29,7 @@ class LockMyXApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppLog.init(this)
-        AppLog.log("app", "LockMyX v1.4 started")
+        AppLog.log("app", "LockMyX v1.5 started")
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, e ->
             AppLog.error("crash", "Uncaught on ${thread.name}", e)
@@ -93,6 +93,12 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
     var slideshow by remember { mutableStateOf<List<VaultItem>?>(null) }
     var pinFlow by remember { mutableStateOf<String?>(null) } // "change" | "fake"
     var confirmLock by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<Updater.Info?>(null) }
+    LaunchedEffect(Unit) {
+        updateInfo = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            Updater.check(ctx)
+        }
+    }
     val refresh: () -> Unit = { refreshKey++ }
 
     fun lockNow() {
@@ -152,6 +158,7 @@ fun AppRoot(real: VaultStore, fake: VaultStore, prefs: Prefs, onThemeChanged: ()
         }
     }
 
+    ForceUpdateDialog(updateInfo)
     when (val r = route) {
         is Route.Folder -> FolderGateScreen(onReady = {
             route = startRoute(ctx, real); onThemeChanged(); refresh()

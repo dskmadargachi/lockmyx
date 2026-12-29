@@ -261,6 +261,8 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
     var themeDialog by remember { mutableStateOf(false) }
     var intruderList by remember { mutableStateOf(false) }
     var logOpen by remember { mutableStateOf(false) }
+    var updateInfo by remember { mutableStateOf<Updater.Info?>(null) }
+    var updateChecking by remember { mutableStateOf(false) }
     var fakeMenu by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
     val backupLauncher = rememberLauncherForActivityResult(
@@ -345,18 +347,32 @@ fun SettingsScreen(store: VaultStore, fake: VaultStore, prefs: Prefs,
         item { SettingsRow(Icons.Filled.DarkMode, "Theme",
             when { prefs.followSystemTheme -> "System"
                    prefs.darkMode -> "Dark"; else -> "Light" }) { themeDialog = true } }
+        item { SettingsRow(Icons.Filled.SystemUpdate, "App update",
+            "LockMyX v" + Updater.installed(ctx).versionName +
+            " — tap to check for update") {
+            if (!updateChecking) {
+                updateChecking = true
+                scope.launch {
+                    val info = withContext(Dispatchers.IO) { Updater.check(ctx) }
+                    updateChecking = false
+                    if (info != null) updateInfo = info
+                    else toast(ctx, "LockMyX is up to date")
+                }
+            }
+        } }
         item { SettingsRow(Icons.Filled.Article, "Log",
             "Crash, error and import log — copy or share") { logOpen = true } }
         item { SettingsRow(Icons.Filled.Lock, "Lock now", "Erase key and lock the vault") {
             onLockNow()
         } }
         item {
-            Text("LockMyX v1.4 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player\nHidden .LockMyX folder survives uninstall",
+            Text("LockMyX v1.5 · by rajeshshop.in\nAES-256-GCM per file · PBKDF2 PIN key · mpv player\nHidden .LockMyX folder survives uninstall",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
                 modifier = Modifier.padding(20.dp))
         }
     }
 
+    ForceUpdateDialog(updateInfo)
     if (autoLockDialog) AlertDialog(onDismissRequest = { autoLockDialog = false },
         title = { Text("Auto-lock") },
         text = { Column {
